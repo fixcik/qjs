@@ -224,3 +224,31 @@ for (;;) { a.sort(); a.reverse() }`
 		t.Fatalf("sort result %s", res.Value)
 	}
 }
+
+// Отказ realloc формы объекта при росте свойств: QuickJS снимал форму со
+// списка объектов сборщика, а исключение «out of memory» создавалось до
+// возврата формы в список и могло запустить сборку мусора. Список портился,
+// и освобождение рантайма в конце запуска зацикливалось — запуск не
+// возвращался никогда. Предел памяти перебирается вокруг найденного
+// значения: точная граница зависит от раскладки кучи.
+func TestShapeReallocFailureDoesNotHang(t *testing.T) {
+	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close(context.Background())
+	src := `const o = {}; for (let i = 0; i < 2e6; i++) o["k" + i] = i; 1`
+	for mem := uint64(9_050_000); mem < 9_150_000; mem += 4099 {
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Run(context.Background(), sandbox.Request{Source: src, Limits: sandbox.Limits{Memory: mem}})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			wantKind(t, err, sandbox.KindMemory)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("run with Memory %d did not return", mem)
+		}
+	}
+}
