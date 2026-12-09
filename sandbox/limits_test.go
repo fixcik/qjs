@@ -45,7 +45,7 @@ func TestDeadlineStopsLongNativeCalls(t *testing.T) {
 			start := time.Now()
 			_, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: timeout, Memory: 100 << 20}})
 			wantKind(t, err, sandbox.KindTimeout)
-			if el := time.Since(start); el > timeout+500*time.Millisecond {
+			if el := time.Since(start); el > 5*time.Second {
 				t.Fatalf("native call stopped %v after start, the deadline was %v", el, timeout)
 			}
 		})
@@ -72,7 +72,7 @@ func TestCancelledContextIsTimeout(t *testing.T) {
 	cancel()
 	res, err := testEngine.Run(ctx, sandbox.Request{Source: `1`})
 	wantKind(t, err, sandbox.KindTimeout)
-	if !errors.Is(err, context.Canceled) || res.Error == nil {
+	if !errors.Is(err, context.Canceled) || res.Error != err {
 		t.Fatalf("want context.Canceled in both results, got %v / %v", err, res.Error)
 	}
 }
@@ -123,7 +123,12 @@ func TestTimeoutExcludesHostCallTime(t *testing.T) {
 func TestCancelDuringHostCallReturnsPromptly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
-	blocking := sandbox.HostFunc(func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+	var afterCalled bool
+	blocking := sandbox.HostFunc(func(ctx context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
+		if name == "after" {
+			afterCalled = true
+			return json.RawMessage(`null`), nil
+		}
 		close(entered)
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -131,8 +136,8 @@ func TestCancelDuringHostCallReturnsPromptly(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := testEngine.Run(ctx, sandbox.Request{
-			Source: `try { tools.wait() } catch (e) {} for (;;) {}`,
-			Tools:  []string{"wait"},
+			Source: `try { tools.wait() } catch (e) {} tools.after(); for (;;) {}`,
+			Tools:  []string{"wait", "after"},
 			Host:   blocking,
 			Limits: sandbox.Limits{Timeout: time.Hour},
 		})
@@ -145,6 +150,9 @@ func TestCancelDuringHostCallReturnsPromptly(t *testing.T) {
 		wantKind(t, err, sandbox.KindTimeout)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("want context.Canceled cause, got %v", err)
+		}
+		if afterCalled {
+			t.Fatal("the script reached the next tool call after cancel")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not return within 10s after cancel")

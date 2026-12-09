@@ -139,7 +139,8 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if err := ctx.Err(); err != nil {
-		return Result{Error: &Error{Kind: KindTimeout, Message: err.Error(), cause: err}}, &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
+		e := &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
+		return Result{Error: e}, e
 	}
 	inst, err := e.acquire(ctx)
 	if err != nil {

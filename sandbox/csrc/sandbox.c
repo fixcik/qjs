@@ -66,6 +66,7 @@ typedef struct {
     int oom;
     int aborted;
     int timed_out;
+    int teardown; /* скрипт завершён: освобождение рантайма не ограничиваем */
     uint32_t allocs_since_poll;
     size_t bytes_since_poll;
     uint64_t rng;
@@ -78,26 +79,34 @@ static RunState st;
  * регулярных выражений. Встроенные функции на C (JSON.stringify, join,
  * replace над большими строками) работают без него и могут идти секундами.
  * Почти все они выделяют память, поэтому срок проверяется ещё и здесь:
- * раз в ALLOC_POLL_COUNT выделений или ALLOC_POLL_BYTES байт. После
- * истечения срока выделение отказывает, QuickJS разворачивает стек как при
- * нехватке памяти, а итог запуска — прерывание, а не память.
+ * раз в ALLOC_POLL_COUNT выделений или ALLOC_POLL_BYTES байт.
+ *
+ * После истечения срока отказываем только крупным выделениям (от
+ * REFUSE_MIN_BYTES): так рвутся растущие буферы долгих встроенных функций,
+ * а QuickJS разворачивает стек как при нехватке памяти. Мелкие выделения не
+ * отказываем: часть путей QuickJS при отказе мелкого выделения теряет
+ * объекты (замер: до 36 КБ неосвобождённого рантайма примерно в каждом
+ * шестом запуске), а дальше скрипт всё равно остановит обработчик прерываний.
  */
 #define ALLOC_POLL_COUNT 256
 #define ALLOC_POLL_BYTES (1u << 20)
+#define REFUSE_MIN_BYTES 4096
 
-static int deadline_passed(size_t size)
+static int deadline_refuses(size_t size)
 {
-    if (st.timed_out)
-        return 1;
-    st.allocs_since_poll++;
-    st.bytes_since_poll += size;
-    if (st.allocs_since_poll < ALLOC_POLL_COUNT && st.bytes_since_poll < ALLOC_POLL_BYTES)
+    if (st.teardown)
         return 0;
-    st.allocs_since_poll = 0;
-    st.bytes_since_poll = 0;
-    if (host_interrupt())
-        st.timed_out = 1;
-    return st.timed_out;
+    if (!st.timed_out) {
+        st.allocs_since_poll++;
+        st.bytes_since_poll += size;
+        if (st.allocs_since_poll < ALLOC_POLL_COUNT && st.bytes_since_poll < ALLOC_POLL_BYTES)
+            return 0;
+        st.allocs_since_poll = 0;
+        st.bytes_since_poll = 0;
+        if (host_interrupt())
+            st.timed_out = 1;
+    }
+    return st.timed_out && size >= REFUSE_MIN_BYTES;
 }
 
 static void account(size_t add, size_t sub)
@@ -109,14 +118,14 @@ static void account(size_t add, size_t sub)
 
 static int over_limit(size_t add, size_t sub)
 {
-    if (st.limit == 0)
+    if (st.limit == 0 || st.teardown)
         return 0;
     return st.used + add - sub > st.limit;
 }
 
 static void *sb_js_malloc(void *opaque, size_t size)
 {
-    if (deadline_passed(size))
+    if (deadline_refuses(size))
         return NULL;
     if (over_limit(size, 0)) {
         st.oom = 1;
@@ -137,7 +146,7 @@ static void *sb_js_calloc(void *opaque, size_t count, size_t size)
         st.oom = 1;
         return NULL;
     }
-    if (deadline_passed(count * size))
+    if (deadline_refuses(count * size))
         return NULL;
     if (over_limit(count * size, 0)) {
         st.oom = 1;
@@ -163,7 +172,7 @@ static void sb_js_free(void *opaque, void *ptr)
 static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
 {
     size_t old = ptr ? malloc_usable_size(ptr) : 0;
-    if (size > old && deadline_passed(size - old))
+    if (size > old && deadline_refuses(size))
         return NULL;
     if (size > old && over_limit(size, old)) {
         st.oom = 1;
@@ -594,6 +603,8 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
     } else {
         status = run(ctx, src, src_len);
     }
+    /* Освобождение рантайма не ограничиваем ни сроком, ни пределом. */
+    st.teardown = 1;
     if (ctx)
         JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
