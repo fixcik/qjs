@@ -1,0 +1,557 @@
+/*
+ * Песочница для коротких недоверенных скриптов: QuickJS-ng без quickjs-libc.
+ *
+ * Модуль собирается как WASI reactor. Наружу торчат только функции ниже
+ * (sb_*), внутрь — импорты модуля "sandbox". Каждый запуск создаёт свой
+ * JSRuntime и JSContext и освобождает их в конце, поэтому экземпляр wasm
+ * можно переиспользовать: состояние скрипта между запусками не переживает.
+ *
+ * Модулей qjs:std, qjs:os, qjs:bjson, загрузчика модулей, таймеров, файлов
+ * и сети здесь нет: контекст собирается из встроенных объектов языка вручную.
+ */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <malloc.h>
+
+#include "quickjs.h"
+
+#define IMPORT(name) __attribute__((import_module("sandbox"), import_name(name)))
+#define EXPORT(name) __attribute__((export_name(name)))
+
+/* Хост решает, прервать ли скрипт: истёк срок или отменён контекст. */
+IMPORT("interrupt") extern int32_t host_interrupt(void);
+/*
+ * Вызов тула хоста. Возвращает код (BRIDGE_*) и длину ответа в *out_len;
+ * сам ответ (JSON результата или текст ошибки) забирается host_take.
+ */
+IMPORT("call") extern int32_t host_call(const char *name, uint32_t name_len,
+                                        const char *args, uint32_t args_len,
+                                        uint32_t *out_len);
+IMPORT("take") extern void host_take(char *dst);
+/* Выдача данных хосту: результат, текст ошибки, стек, строка лога. */
+IMPORT("output") extern void host_output(int32_t kind, const char *ptr, uint32_t len);
+
+enum {
+    OUT_RESULT = 0,
+    OUT_ERROR = 1,
+    OUT_STACK = 2,
+    OUT_LOG = 3,
+};
+
+enum {
+    BRIDGE_OK = 0,
+    BRIDGE_HOST_ERROR = 1, /* исключение хоста: превращается в исключение JS */
+    BRIDGE_ABORT = 2,      /* лимит моста: запуск завершается без права перехвата */
+};
+
+/* Итог sb_run. Значения — часть ABI, их же знает Go-обвязка. */
+enum {
+    ST_OK = 0,
+    ST_SYNTAX = 1,
+    ST_SCRIPT = 2,
+    ST_INTERRUPTED = 3,
+    ST_MEMORY = 4,
+    ST_STACK = 5,
+    ST_ABORTED = 6,
+    ST_INTERNAL = 7,
+};
+
+/* Учёт памяти одного запуска. Лимит проверяется здесь, а не в QuickJS:
+ * так мы знаем, что отказ был именно по памяти. */
+typedef struct {
+    size_t used;
+    size_t peak;
+    size_t limit;
+    int oom;
+    int aborted;
+    uint64_t rng;
+} RunState;
+
+static RunState st;
+
+static void account(size_t add, size_t sub)
+{
+    st.used = st.used + add - sub;
+    if (st.used > st.peak)
+        st.peak = st.used;
+}
+
+static int over_limit(size_t add, size_t sub)
+{
+    if (st.limit == 0)
+        return 0;
+    return st.used + add - sub > st.limit;
+}
+
+static void *sb_js_malloc(void *opaque, size_t size)
+{
+    if (over_limit(size, 0)) {
+        st.oom = 1;
+        return NULL;
+    }
+    void *p = malloc(size);
+    if (!p) {
+        st.oom = 1;
+        return NULL;
+    }
+    account(malloc_usable_size(p), 0);
+    return p;
+}
+
+static void *sb_js_calloc(void *opaque, size_t count, size_t size)
+{
+    if (size != 0 && count > SIZE_MAX / size) {
+        st.oom = 1;
+        return NULL;
+    }
+    if (over_limit(count * size, 0)) {
+        st.oom = 1;
+        return NULL;
+    }
+    void *p = calloc(count, size);
+    if (!p) {
+        st.oom = 1;
+        return NULL;
+    }
+    account(malloc_usable_size(p), 0);
+    return p;
+}
+
+static void sb_js_free(void *opaque, void *ptr)
+{
+    if (!ptr)
+        return;
+    account(0, malloc_usable_size(ptr));
+    free(ptr);
+}
+
+static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
+{
+    size_t old = ptr ? malloc_usable_size(ptr) : 0;
+    if (size > old && over_limit(size, old)) {
+        st.oom = 1;
+        return NULL;
+    }
+    void *p = realloc(ptr, size);
+    if (!p && size != 0) {
+        st.oom = 1;
+        return NULL;
+    }
+    account(p ? malloc_usable_size(p) : 0, old);
+    return p;
+}
+
+static size_t sb_js_usable_size(const void *ptr)
+{
+    return malloc_usable_size((void *)ptr);
+}
+
+static const JSMallocFunctions sb_malloc_funcs = {
+    sb_js_calloc, sb_js_malloc, sb_js_free, sb_js_realloc, sb_js_usable_size,
+};
+
+/* После отказа по памяти или по лимиту моста скрипт не должен продолжать:
+ * прерывание в QuickJS не перехватывается try/catch. */
+static int interrupt_handler(JSRuntime *rt, void *opaque)
+{
+    if (st.oom || st.aborted)
+        return 1;
+    return host_interrupt();
+}
+
+/* xorshift64*: тот же генератор, что у QuickJS, но зерно задаёт хост. */
+static JSValue js_math_random(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    uint64_t x = st.rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    st.rng = x;
+    uint64_t v = (x * 0x2545F4914F6CDD1DULL) >> 11; /* 53 бита */
+    return JS_NewFloat64(ctx, (double)v / (double)(1ULL << 53));
+}
+
+static void output_value_string(JSContext *ctx, int kind, JSValueConst v)
+{
+    size_t len;
+    const char *s = JS_ToCStringLen(ctx, &len, v);
+    if (!s) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    host_output(kind, s, (uint32_t)len);
+    JS_FreeCString(ctx, s);
+}
+
+/* console.log: строки как есть, остальное — JSON, иначе String(). */
+static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue parts = JS_NewArray(ctx);
+    if (JS_IsException(parts))
+        return parts;
+    for (int i = 0; i < argc; i++) {
+        JSValue s;
+        if (JS_IsString(argv[i])) {
+            s = JS_DupValue(ctx, argv[i]);
+        } else {
+            s = JS_JSONStringify(ctx, argv[i], JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(s)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                s = JS_UNDEFINED;
+            }
+            if (JS_IsUndefined(s))
+                s = JS_ToString(ctx, argv[i]);
+        }
+        if (JS_IsException(s)) {
+            JS_FreeValue(ctx, parts);
+            return s;
+        }
+        JS_SetPropertyUint32(ctx, parts, (uint32_t)i, s);
+    }
+    JSValue join = JS_GetPropertyStr(ctx, parts, "join");
+    JSValue sep = JS_NewString(ctx, " ");
+    JSValue line = JS_Call(ctx, join, parts, 1, (JSValueConst *)&sep);
+    JS_FreeValue(ctx, sep);
+    JS_FreeValue(ctx, join);
+    JS_FreeValue(ctx, parts);
+    if (JS_IsException(line))
+        return line;
+    output_value_string(ctx, OUT_LOG, line);
+    JS_FreeValue(ctx, line);
+    return JS_UNDEFINED;
+}
+
+/* JS_ThrowPlainError форматирует текст в буфер на 256 байт и обрезает
+ * длинные сообщения хоста, поэтому ошибку собираем сами. */
+static JSValue throw_error(JSContext *ctx, const char *msg, size_t len)
+{
+    JSValue err = JS_NewError(ctx);
+    if (JS_IsException(err))
+        return err;
+    JSValue m = JS_NewStringLen(ctx, msg, len);
+    if (JS_IsException(m) ||
+        JS_DefinePropertyValueStr(ctx, err, "message", m, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, err);
+        return JS_EXCEPTION;
+    }
+    return JS_Throw(ctx, err);
+}
+
+/* Мост к тулам хоста: tools.<имя>(args) -> JSON.parse(host.call(имя, JSON.stringify(args))). */
+static JSValue js_tool_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+                            int magic, JSValueConst *func_data)
+{
+    size_t name_len, args_len;
+    const char *name = JS_ToCStringLen(ctx, &name_len, func_data[0]);
+    if (!name)
+        return JS_EXCEPTION;
+
+    JSValue arg = argc > 0 ? argv[0] : JS_NULL;
+    JSValue args_json = JS_JSONStringify(ctx, arg, JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(args_json)) {
+        JS_FreeCString(ctx, name);
+        return args_json;
+    }
+    if (JS_IsUndefined(args_json))
+        args_json = JS_NewString(ctx, "null");
+    const char *args = JS_ToCStringLen(ctx, &args_len, args_json);
+    JS_FreeValue(ctx, args_json);
+    if (!args) {
+        JS_FreeCString(ctx, name);
+        return JS_EXCEPTION;
+    }
+
+    uint32_t out_len = 0;
+    int32_t code = host_call(name, (uint32_t)name_len, args, (uint32_t)args_len, &out_len);
+    JS_FreeCString(ctx, name);
+    JS_FreeCString(ctx, args);
+
+    char *buf = js_malloc(ctx, (size_t)out_len + 1);
+    if (!buf)
+        return JS_EXCEPTION;
+    host_take(buf);
+    buf[out_len] = 0;
+
+    JSValue ret;
+    switch (code) {
+    case BRIDGE_OK:
+        ret = JS_ParseJSON(ctx, buf, out_len, "<tool result>");
+        break;
+    case BRIDGE_HOST_ERROR:
+        ret = throw_error(ctx, buf, out_len);
+        break;
+    default:
+        st.aborted = 1;
+        JS_ThrowInternalError(ctx, "%s", buf);
+        JSValue exc = JS_GetException(ctx);
+        JS_SetUncatchableError(ctx, exc);
+        ret = JS_Throw(ctx, exc);
+        break;
+    }
+    js_free(ctx, buf);
+    return ret;
+}
+
+static int set_global(JSContext *ctx, JSValueConst global, const char *name, JSValue v)
+{
+    if (JS_IsException(v))
+        return -1;
+    return JS_SetPropertyStr(ctx, global, name, v) < 0 ? -1 : 0;
+}
+
+/* tools — обычный объект с функцией на каждое имя, которое хост передал
+ * через нулевые разделители. Незнакомое имя даёт обычный TypeError. */
+static int install_tools(JSContext *ctx, JSValueConst global, const char *names, size_t len)
+{
+    JSValue tools = JS_NewObject(ctx);
+    if (JS_IsException(tools))
+        return -1;
+    size_t i = 0;
+    while (i < len) {
+        size_t n = strnlen(names + i, len - i);
+        if (n > 0) {
+            JSValue name = JS_NewStringLen(ctx, names + i, n);
+            JSValue fn = JS_NewCFunctionData(ctx, js_tool_call, 1, 0, 1, (JSValueConst *)&name);
+            JS_FreeValue(ctx, name);
+            if (JS_IsException(fn) ||
+                JS_DefinePropertyValueStr(ctx, tools, names + i, fn, JS_PROP_ENUMERABLE) < 0) {
+                JS_FreeValue(ctx, tools);
+                return -1;
+            }
+        }
+        i += n + 1;
+    }
+    if (JS_PreventExtensions(ctx, tools) < 0) {
+        JS_FreeValue(ctx, tools);
+        return -1;
+    }
+    return set_global(ctx, global, "tools", tools);
+}
+
+static int install_globals(JSContext *ctx, const char *input, size_t input_len,
+                           const char *tools, size_t tools_len)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    int rc = -1;
+
+    JSValue math = JS_GetPropertyStr(ctx, global, "Math");
+    if (set_global(ctx, math, "random", JS_NewCFunction(ctx, js_math_random, "random", 0)) < 0) {
+        JS_FreeValue(ctx, math);
+        goto done;
+    }
+    JS_FreeValue(ctx, math);
+
+    JSValue console = JS_NewObject(ctx);
+    if (set_global(ctx, console, "log", JS_NewCFunction(ctx, js_console_log, "log", 1)) < 0 ||
+        set_global(ctx, global, "console", console) < 0)
+        goto done;
+
+    JSValue in = input_len > 0 ? JS_ParseJSON(ctx, input, input_len, "<input>") : JS_NULL;
+    if (set_global(ctx, global, "input", in) < 0)
+        goto done;
+
+    if (install_tools(ctx, global, tools, tools_len) < 0)
+        goto done;
+    rc = 0;
+done:
+    JS_FreeValue(ctx, global);
+    return rc;
+}
+
+/* Контекст только со встроенными объектами языка. Нет Performance (настоящие
+ * монотонные часы) и WeakRef/FinalizationRegistry (их поведение зависит от
+ * момента сборки мусора и ломает детерминизм). */
+static JSContext *new_context(JSRuntime *rt)
+{
+    JSContext *ctx = JS_NewContextRaw(rt);
+    if (!ctx)
+        return NULL;
+    JS_AddIntrinsicBaseObjects(ctx);
+    JS_AddIntrinsicDate(ctx);
+    JS_AddIntrinsicEval(ctx);
+    JS_AddIntrinsicRegExp(ctx);
+    JS_AddIntrinsicJSON(ctx);
+    JS_AddIntrinsicProxy(ctx);
+    JS_AddIntrinsicMapSet(ctx);
+    JS_AddIntrinsicTypedArrays(ctx);
+    JS_AddIntrinsicPromise(ctx);
+    JS_AddIntrinsicBigInt(ctx);
+    return ctx;
+}
+
+static int is_stack_overflow(JSContext *ctx, JSValueConst exc)
+{
+    if (!JS_IsError(ctx, exc))
+        return 0;
+    JSValue msg = JS_GetPropertyStr(ctx, exc, "message");
+    const char *s = JS_ToCString(ctx, msg);
+    JS_FreeValue(ctx, msg);
+    if (!s) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    int r = strcmp(s, "Maximum call stack size exceeded") == 0;
+    JS_FreeCString(ctx, s);
+    return r;
+}
+
+/* Классификация исключения. Флаги памяти и моста важнее текста исключения:
+ * скрипт мог перехватить первое исключение и бросить своё. */
+static int report_exception(JSContext *ctx, int syntax)
+{
+    JSValue exc = JS_GetException(ctx);
+    int status;
+    if (st.oom)
+        status = ST_MEMORY;
+    else if (st.aborted)
+        status = ST_ABORTED;
+    else if (JS_IsUncatchableError(ctx, exc))
+        status = ST_INTERRUPTED;
+    else if (syntax)
+        status = ST_SYNTAX;
+    else if (is_stack_overflow(ctx, exc))
+        status = ST_STACK;
+    else
+        status = ST_SCRIPT;
+
+    if (!st.oom) {
+        output_value_string(ctx, OUT_ERROR, exc);
+        if (JS_IsError(ctx, exc)) {
+            JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
+            if (JS_IsString(stack))
+                output_value_string(ctx, OUT_STACK, stack);
+            JS_FreeValue(ctx, stack);
+        }
+    }
+    JS_FreeValue(ctx, exc);
+    return status;
+}
+
+/* Микрозадачи (then у промисов) выполняем до конца: таймеров нет, поэтому
+ * очередь конечна, а бесконечную цепочку остановит прерывание. */
+static int drain_jobs(JSRuntime *rt)
+{
+    JSContext *c;
+    for (;;) {
+        int r = JS_ExecutePendingJob(rt, &c);
+        if (r <= 0)
+            return r;
+    }
+}
+
+static int finish_value(JSContext *ctx, JSValue v)
+{
+    /* Скрипт мог перехватить отказ по памяти или по мосту и успеть
+     * вернуть значение до следующей проверки прерывания. */
+    if (st.oom || st.aborted) {
+        JS_FreeValue(ctx, v);
+        return st.oom ? ST_MEMORY : ST_ABORTED;
+    }
+    if (JS_IsPromise(v)) {
+        JSPromiseStateEnum ps = JS_PromiseState(ctx, v);
+        if (ps == JS_PROMISE_REJECTED) {
+            JSValue reason = JS_PromiseResult(ctx, v);
+            JS_FreeValue(ctx, v);
+            JS_Throw(ctx, reason);
+            return report_exception(ctx, 0);
+        }
+        if (ps == JS_PROMISE_PENDING) {
+            JS_FreeValue(ctx, v);
+            JS_ThrowTypeError(ctx, "script result is a promise that never settles");
+            return report_exception(ctx, 0);
+        }
+        JSValue res = JS_PromiseResult(ctx, v);
+        JS_FreeValue(ctx, v);
+        v = res;
+    }
+    JSValue json = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+    JS_FreeValue(ctx, v);
+    if (JS_IsException(json))
+        return report_exception(ctx, 0);
+    if (JS_IsUndefined(json)) {
+        host_output(OUT_RESULT, "null", 4);
+    } else {
+        output_value_string(ctx, OUT_RESULT, json);
+    }
+    JS_FreeValue(ctx, json);
+    return ST_OK;
+}
+
+static int run(JSContext *ctx, const char *src, size_t src_len)
+{
+    JSValue fn = JS_Eval(ctx, src, src_len, "<script>",
+                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(fn))
+        return report_exception(ctx, 1);
+    JSValue v = JS_EvalFunction(ctx, fn);
+    if (JS_IsException(v))
+        return report_exception(ctx, 0);
+    if (drain_jobs(JS_GetRuntime(ctx)) < 0) {
+        JS_FreeValue(ctx, v);
+        return report_exception(ctx, 0);
+    }
+    return finish_value(ctx, v);
+}
+
+EXPORT("sb_alloc") void *sb_alloc(uint32_t size)
+{
+    return malloc(size ? size : 1);
+}
+
+EXPORT("sb_free") void sb_free(void *p)
+{
+    free(p);
+}
+
+/* Пик памяти рантайма QuickJS за последний запуск, в байтах. */
+EXPORT("sb_peak") uint64_t sb_peak(void)
+{
+    return st.peak;
+}
+
+/* Сколько байт рантайма осталось неосвобождённым после последнего запуска
+ * (для теста на утечки; должно быть 0). */
+EXPORT("sb_leaked") uint64_t sb_leaked(void)
+{
+    return st.used;
+}
+
+/*
+ * Один запуск скрипта. Все буферы принадлежат хосту (выделены sb_alloc).
+ * src и input должны заканчиваться нулевым байтом за пределами длины
+ * (src[src_len] == 0): этого требуют JS_Eval и JS_ParseJSON.
+ * tools — имена тулов, каждое заканчивается нулевым байтом.
+ */
+EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
+                                const char *input, uint32_t input_len,
+                                const char *tools, uint32_t tools_len,
+                                uint64_t mem_limit, uint32_t stack_size, uint64_t seed)
+{
+    memset(&st, 0, sizeof(st));
+    st.limit = mem_limit;
+    st.rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+
+    JSRuntime *rt = JS_NewRuntime2(&sb_malloc_funcs, NULL);
+    if (!rt)
+        return ST_MEMORY;
+    JS_UpdateStackTop(rt);
+    JS_SetMaxStackSize(rt, stack_size);
+    JS_SetInterruptHandler(rt, interrupt_handler, NULL);
+
+    int status;
+    JSContext *ctx = new_context(rt);
+    if (!ctx) {
+        status = st.oom ? ST_MEMORY : ST_INTERNAL;
+    } else if (install_globals(ctx, input, input_len, tools, tools_len) < 0) {
+        status = report_exception(ctx, 0);
+        if (status == ST_SCRIPT)
+            status = ST_INTERNAL;
+    } else {
+        status = run(ctx, src, src_len);
+    }
+    if (ctx)
+        JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return status;
+}
