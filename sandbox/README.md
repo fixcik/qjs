@@ -47,15 +47,18 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
 | JSON | разобранное значение | — |
 | `*sandbox.ToolError` | перехватываемое `Error` с `message` и `code` (тексты до 16 КиБ) | — |
 | любую другую ошибку, в том числе `ctx.Err()` и `sandbox.Abort(err)` | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, исходная ошибка через `errors.Is` |
+| панику | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, причина `*sandbox.HostPanicError` (Go-стек — в поле `Stack`) |
 
 Отмена `ctx` вызывающего во время запуска даёт `KindTimeout` с причиной `context.Cause(ctx)`, даже если
 отмену увидел тул. Исчерпанный `Limits.Timeout` — `KindTimeout` с причиной `sandbox.ErrScriptTimeout`:
-`errors.Is` отличает его от дедлайна контекста.
+`errors.Is` отличает его от дедлайна контекста. Собственный `context.DeadlineExceeded` тула — это
+обрыв: `KindHostAbort`, хотя `errors.Is(err, context.DeadlineExceeded)` тоже истинно.
 
 ### Настройки
 
 - `Request.AsFunction` — исполнить `Source` как тело асинхронной функции: `return` и `await` на верхнем
-  уровне, результат — значение `return`. Номера строк в стеке не сдвигаются.
+  уровне, результат — значение `return`. Номера строк в стеке не сдвигаются. Обёртка текстовая, тело
+  может из неё выйти; на безопасность это не влияет.
 - `Limits.MaxLogBytes = sandbox.NoLog` — не копить `console.log` (`LogsTruncated` становится `true` при
   первой строке). Каждая строка лога стоит длину + 1 байт предела.
 - `Options.PoolSize: -1` — свежий экземпляр на каждый запуск: память кучи не переходит между запусками.

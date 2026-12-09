@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Проверка build-wasm.sh на подложенных инструментах:
 #  1) поддельный clang в старом месте распаковки не исполняется;
-#  2) подменённый архив в кэше отвергается по контрольной сумме.
+#  2) пересборка даёт тот же sha, что закоммиченный qjs.wasm;
+#  3) подменённый архив в кэше отвергается по контрольной сумме.
 # Работает на копии кэша архивов во временной папке. Скрипт пересобирает
 # sandbox/qjs.wasm и после проверки восстанавливает его из git, поэтому
 # отказывается работать, если в нём есть незакоммиченные изменения.
@@ -29,6 +30,15 @@ if [[ -e "$WORK/planted-ran" ]]; then
   exit 1
 fi
 echo "ok: planted tools are ignored"
+
+# Пересборка воспроизводима: sha равен закоммиченному qjs.wasm.
+committed=$(git -C "$REPO" show HEAD:sandbox/qjs.wasm | shasum -a 256 | cut -d' ' -f1)
+rebuilt=$(shasum -a 256 "$REPO/sandbox/qjs.wasm" | cut -d' ' -f1)
+if [[ "$committed" != "$rebuilt" ]]; then
+  echo "FAIL: rebuilt qjs.wasm $rebuilt differs from the committed $committed" >&2
+  exit 1
+fi
+echo "ok: rebuild matches the committed qjs.wasm"
 
 archive=$(ls "$WORK/tc/cache"/binaryen-*.tar.gz)
 printf 'x' >> "$archive"
