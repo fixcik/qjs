@@ -15,6 +15,7 @@ var stringLoops = []string{
 	`const s = "a".repeat(5e7); s.replaceAll("a", "bb").length`,
 	`const s = "a".repeat(5e7); s.replaceAll("a", "").length`,
 	`const s = "a".repeat(5e7); s.replaceAll("a", "$&").length`,
+	`const s = "a".repeat(3e7); s.replaceAll("", "-").length`,
 	`const s = "a".repeat(1e7); s.replaceAll("a".repeat(1000) + "b", "").length`,
 	`const s = "a".repeat(5e7); s.replace(/a/g, "bb").length`,
 	`const s = "a".repeat(1e7); s.replace(/a/g, () => "b").length`,
