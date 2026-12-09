@@ -20,8 +20,10 @@ QUICKJS_COMMIT=d01ca4491fb24ccfeccb4c7394e28a3b21fd5986
 WASM_STACK_SIZE=2097152
 # Сколько тиков счётчика прерываний QuickJS (из 10 000 между опросами)
 # списывать за вызов встроенной функции на C. 10000 — опрос после каждого
-# такого вызова. Замер цены — docs/sandbox-results.md.
-NATIVE_CALL_TICKS=${NATIVE_CALL_TICKS:-10000}
+# такого вызова. Значение закреплено: на нём держится то, что скрипт не
+# выполняет ни одного вызова после обрыва моста (sandbox.c проверяет его
+# при компиляции). Замер цены — docs/sandbox-results.md.
+NATIVE_CALL_TICKS=10000
 
 # Контрольные суммы релизных архивов (поле digest на странице релиза GitHub).
 wasi_sdk_sha256() {
@@ -115,7 +117,8 @@ ensure_quickjs() {
     echo "qjswasm/quickjs is at $head, want $QUICKJS_COMMIT" >&2
     exit 1
   fi
-  if ! git -C "$dir" diff --quiet; then
+  # diff HEAD видит и проиндексированные правки, а не только рабочее дерево.
+  if ! git -C "$dir" diff --quiet HEAD; then
     echo "qjswasm/quickjs has local changes; the build needs a clean checkout" >&2
     exit 1
   fi
@@ -133,7 +136,7 @@ build() {
   local cc="$WASI_SDK/bin/clang"
   local cflags=(
     --target=wasm32-wasip1 --sysroot="$WASI_SDK/share/wasi-sysroot"
-    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS -DSANDBOX_PROPERTY_POLL
+    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS -DSANDBOX_PROPERTY_POLL -DSANDBOX_SIZE_CHECKS -DSANDBOX_STRING_POLL
     -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS
     -fno-ident -ffile-prefix-map="$BUILD/src"=. -ffile-prefix-map="$BUILD/toolchain"=/toolchain -Wno-everything
   )

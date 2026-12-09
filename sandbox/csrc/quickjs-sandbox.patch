@@ -1,6 +1,43 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2582,7 +2582,7 @@
+@@ -1679,7 +1679,18 @@
+ char *js_strdup(JSContext *ctx, const char *str)
+ {
+     return js_strndup(ctx, str, strlen(str));
++}
++
++#ifdef SANDBOX_SIZE_CHECKS
++/* Размер массива из n элементов по elem байт. При переполнении size_t
++ * (в wasm32 он 32-битный) — SIZE_MAX: такой запрос аллокатор отвергает как
++ * нехватку памяти, а не выделяет маленький буфер, за конец которого потом
++ * пишут n элементов. */
++static inline size_t sandbox_array_bytes(uint64_t n, size_t elem)
++{
++    return n > SIZE_MAX / elem ? SIZE_MAX : (size_t)(n * elem);
+ }
++#endif
+ 
+ static no_inline int js_realloc_array(JSContext *ctx, void **parray,
+                                       int elem_size, int *psize, int req_size)
+@@ -1687,9 +1698,17 @@
+     int new_size;
+     size_t slack;
+     void *new_array;
++#ifdef SANDBOX_SIZE_CHECKS
++    int64_t want = max_int64(req_size, (int64_t)*psize * 3 / 2);
++    if (want > INT_MAX)
++        want = req_size;
++    new_size = (int)want;
++    new_array = js_realloc2(ctx, *parray, sandbox_array_bytes(new_size, elem_size), &slack);
++#else
+     /* XXX: potential arithmetic overflow */
+     new_size = max_int(req_size, *psize * 3 / 2);
+     new_array = js_realloc2(ctx, *parray, new_size * elem_size, &slack);
++#endif
+     if (!new_array)
+         return -1;
+     new_size += slack / elem_size;
+@@ -2582,7 +2601,7 @@
  
  static void update_stack_limit(JSRuntime *rt)
  {
@@ -9,7 +46,90 @@
      rt->stack_limit = 0; /* no limit */
  #else
      if (rt->stack_size == 0) {
-@@ -8342,6 +8342,12 @@
+@@ -3797,6 +3816,24 @@
+    if string_buffer_init() or another string_buffer function returns an error.
+    If the error_status is set, string_buffer_end() returns JS_EXCEPTION.
+  */
++#ifdef SANDBOX_STRING_POLL
++static int __js_poll_interrupts(JSContext *ctx);
++
++/* Встроенные строковые циклы идут без интерпретатора: списываем с бюджета
++ * опроса work тиков (примерно восемь символов на тик) и при исчерпании
++ * зовём обработчик прерываний. */
++static inline int sandbox_charge(JSContext *ctx, int64_t work)
++{
++    if (work >= ctx->interrupt_counter)
++        return __js_poll_interrupts(ctx);
++    ctx->interrupt_counter -= (int)work;
++    return 0;
++}
++#define SANDBOX_CHARGE(ctx, work) sandbox_charge(ctx, work)
++#else
++#define SANDBOX_CHARGE(ctx, work) 0
++#endif
++
+ static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size,
+                                int is_wide)
+ {
+@@ -3905,8 +3942,25 @@
+ }
+ 
+ /* 0 <= c <= 0xff */
++/* Посимвольная запись в буфер (toUpperCase, JSON, normalize…) идёт без
++ * выделений между ростами буфера: раз в 4096 символов списываем тики. */
++#ifdef SANDBOX_STRING_POLL
++#define SANDBOX_BUFFER_POLL(s) \
++    if (unlikely(((s)->len & 4095) == 4095) && sandbox_charge((s)->ctx, 512)) \
++        return string_buffer_set_error(s)
++/* Запись куска: тики за каждые пересечённые 4096 символов. */
++#define SANDBOX_WRITE_POLL(s, n) \
++    if (unlikely((((s)->len + (n)) >> 12) != ((s)->len >> 12)) && \
++        sandbox_charge((s)->ctx, ((int64_t)(n) >> 3) + 512)) \
++        return string_buffer_set_error(s)
++#else
++#define SANDBOX_BUFFER_POLL(s) do { } while (0)
++#define SANDBOX_WRITE_POLL(s, n) do { } while (0)
++#endif
++
+ static int string_buffer_putc8(StringBuffer *s, uint32_t c)
+ {
++    SANDBOX_BUFFER_POLL(s);
+     if (unlikely(s->len >= s->size)) {
+         if (string_buffer_realloc(s, s->len + 1, c))
+             return -1;
+@@ -3922,6 +3976,7 @@
+ /* 0 <= c <= 0xffff */
+ static int string_buffer_putc16(StringBuffer *s, uint32_t c)
+ {
++    SANDBOX_BUFFER_POLL(s);
+     if (likely(s->len < s->size)) {
+         if (s->is_wide_char) {
+             str16(s->str)[s->len++] = c;
+@@ -3970,6 +4025,7 @@
+ {
+     int i;
+ 
++    SANDBOX_WRITE_POLL(s, len);
+     if (s->len + len > s->size) {
+         if (string_buffer_realloc(s, s->len + len, 0))
+             return -1;
+@@ -3990,6 +4046,7 @@
+ {
+     int c = 0, i;
+ 
++    SANDBOX_WRITE_POLL(s, len);
+     for (i = 0; i < len; i++) {
+         c |= p[i];
+     }
+@@ -7288,6 +7345,7 @@
+     return 0;
+ }
+ 
++
+ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ {
+     if (unlikely(--ctx->interrupt_counter <= 0)) {
+@@ -8342,6 +8400,12 @@
      int ret;
      JSValue obj1;
  
@@ -22,7 +142,7 @@
      if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
          return false;
      p = JS_VALUE_GET_OBJ(obj);
-@@ -8483,6 +8489,12 @@
+@@ -8483,6 +8547,12 @@
      JSValue ret;
      uint32_t tag;
  
@@ -35,7 +155,7 @@
      tag = JS_VALUE_GET_TAG(this_obj);
      if (likely(tag == JS_TAG_OBJECT)) {
          if (JS_VALUE_GET_TAG(prop) == JS_TAG_INT) {
-@@ -8535,6 +8547,12 @@
+@@ -8535,6 +8605,12 @@
      JSAtom prop;
      int present;
  
@@ -48,7 +168,7 @@
      if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
                 (uint64_t)idx <= INT32_MAX)) {
          /* fast path for array and typed array access */
-@@ -8565,6 +8583,10 @@
+@@ -8565,6 +8641,10 @@
      JSAtom prop;
      JSValue val;
  
@@ -59,7 +179,27 @@
      if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
                 (uint64_t)idx <= INT32_MAX)) {
          /* fast path for array and typed array access */
-@@ -9200,6 +9222,13 @@
+@@ -8882,9 +8962,19 @@
+     uint32_t new_size;
+     size_t slack;
+     JSValue *new_array_prop;
++#ifdef SANDBOX_SIZE_CHECKS
++    /* Сравнение беззнаковое: max_int превращал длину больше 2^31 в
++     * отрицательное число и выделял 0 байт. */
++    uint64_t want = (uint64_t)p->u.array.u1.size * 3 / 2;
++    if (want < new_len || want > UINT32_MAX)
++        want = new_len;
++    new_size = (uint32_t)want;
++    new_array_prop = js_realloc2(ctx, p->u.array.u.values, sandbox_array_bytes(new_size, sizeof(JSValue)), &slack);
++#else
+     /* XXX: potential arithmetic overflow */
+     new_size = max_int(new_len, p->u.array.u1.size * 3 / 2);
+     new_array_prop = js_realloc2(ctx, p->u.array.u.values, sizeof(JSValue) * new_size, &slack);
++#endif
+     if (!new_array_prop)
+         return -1;
+     new_size += slack / sizeof(*new_array_prop);
+@@ -9200,6 +9290,13 @@
  static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                                 JSValue prop, JSValue val, int flags)
  {
@@ -73,7 +213,7 @@
      if (likely(JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
                 JS_VALUE_GET_TAG(prop) == JS_TAG_INT)) {
          JSObject *p;
-@@ -9359,7 +9388,13 @@
+@@ -9359,7 +9456,13 @@
          /* fast path for fast arrays */
          return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val,
                                     JS_PROP_THROW);
@@ -87,7 +227,7 @@
      prop = JS_NewAtomInt64(ctx, idx);
      if (prop == JS_ATOM_NULL) {
          JS_FreeValue(ctx, val);
-@@ -10268,6 +10303,10 @@
+@@ -10268,6 +10371,10 @@
      JSObject *p;
      int res;
  
@@ -98,7 +238,7 @@
      obj1 = JS_ToObject(ctx, obj);
      if (JS_IsException(obj1))
          return -1;
-@@ -16240,6 +16279,11 @@
+@@ -16240,6 +16347,11 @@
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
@@ -110,3 +250,99 @@
          return call_func(caller_ctx, func_obj, this_obj, argc,
                           argv, flags);
      }
+@@ -43301,7 +43413,8 @@
+     return -1;
+ }
+ 
+-static int string_indexof(JSString *p1, JSString *p2, int from)
++/* -2 — прерывание (исключение уже брошено). */
++static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
+ {
+     /* assuming 0 <= from <= p1->len */
+     int c, i, j, len1 = p1->len, len2 = p2->len;
+@@ -43311,6 +43424,8 @@
+         j = string_indexof_char(p1, c, i);
+         if (j < 0 || j + len2 > len1)
+             break;
++        if (SANDBOX_CHARGE(ctx, ((int64_t)(j - i) + len2) / 8 + 1))
++            return -2;
+         if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
+             return j;
+     }
+@@ -43451,6 +43566,8 @@
+     ret = -1;
+     if (len >= v_len && inc * (stop - start) >= 0) {
+         for (i = start;; i += inc) {
++            if (SANDBOX_CHARGE(ctx, v_len / 8 + 1))
++                goto fail;
+             if (!string_cmp(p, p1, i, 0, v_len)) {
+                 ret = i;
+                 break;
+@@ -43517,6 +43634,8 @@
+     }
+     if (start >= 0 && start <= stop) {
+         for (i = start;; i++) {
++            if (SANDBOX_CHARGE(ctx, v_len / 8 + 1))
++                goto fail;
+             if (!string_cmp(p, p1, i, 0, v_len)) {
+                 ret = 1;
+                 break;
+@@ -43786,8 +43905,12 @@
+             else
+                 pos = endOfLastMatch + 1;
+         } else {
+-            pos = string_indexof(sp, searchp, endOfLastMatch);
++            pos = string_indexof(ctx, sp, searchp, endOfLastMatch);
+         }
++        /* После отказа буфера или прерывания цикл не продолжаем: иначе он
++         * идёт до конца строки, выделяя подстановки. */
++        if (pos == -2 || b->error_status || SANDBOX_CHARGE(ctx, 1))
++            goto exception;
+         if (pos < 0) {
+             if (is_first) {
+                 string_buffer_free(b);
+@@ -43897,7 +44020,9 @@
+     }
+     q = p;
+     for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
+-        e = string_indexof(sp, rp, q);
++        e = string_indexof(ctx, sp, rp, q);
++        if (e == -2 || SANDBOX_CHARGE(ctx, 1))
++            goto exception;
+         if (e < 0)
+             break;
+         T = js_sub_string(ctx, sp, p, e);
+@@ -44120,7 +44245,8 @@
+         string_buffer_fill(b, string_get(p, 0), n);
+     } else {
+         while (n-- > 0) {
+-            string_buffer_concat(b, p, 0, len);
++            if (string_buffer_concat(b, p, 0, len))
++                break;
+         }
+     }
+     JS_FreeValue(ctx, str);
+@@ -48314,7 +48440,11 @@
+     if (js_get_length32(ctx, &len, prop_array))
+         goto fail;
+     if (len > 0) {
++#ifdef SANDBOX_SIZE_CHECKS
++        tab = js_mallocz(ctx, sandbox_array_bytes(len, sizeof(tab[0])));
++#else
+         tab = js_mallocz(ctx, sizeof(tab[0]) * len);
++#endif
+         if (!tab)
+             goto fail;
+     }
+@@ -55857,7 +55987,11 @@
+             size_t i, j;
+ 
+             /* XXX: a stable sort would use less memory */
++#ifdef SANDBOX_SIZE_CHECKS
++            array_idx = js_malloc(ctx, sandbox_array_bytes(len, sizeof(array_idx[0])));
++#else
+             array_idx = js_malloc(ctx, len * sizeof(array_idx[0]));
++#endif
+             if (!array_idx)
+                 return JS_EXCEPTION;
+             for(i = 0; i < len; i++)

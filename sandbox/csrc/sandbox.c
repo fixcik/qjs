@@ -16,6 +16,13 @@
 
 #include "quickjs.h"
 
+/* После обрыва моста скрипт не должен выполнить ни одного вызова: флаг
+ * aborted замечает опрос перед следующим вызовом функции на C, а он идёт
+ * после каждого вызова только при плате в полный бюджет счётчика. */
+#if !defined(SANDBOX_NATIVE_CALL_TICKS) || SANDBOX_NATIVE_CALL_TICKS < 10000
+#error "SANDBOX_NATIVE_CALL_TICKS must be at least 10000"
+#endif
+
 #define IMPORT(name) __attribute__((import_module("sandbox"), import_name(name)))
 #define EXPORT(name) __attribute__((export_name(name)))
 
@@ -122,7 +129,8 @@ static int over_limit(size_t add, size_t sub)
 {
     if (st.limit == 0 || st.teardown)
         return 0;
-    return st.used + add - sub > st.limit;
+    /* Без переполнения: add бывает SIZE_MAX (переполненный размер массива). */
+    return add > st.limit || st.used - sub > st.limit - add;
 }
 
 static void *sb_js_malloc(void *opaque, size_t size)
