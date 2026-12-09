@@ -54,6 +54,12 @@ func TestTransferDetachesTypedArrays(t *testing.T) {
 	if !strings.Contains(se.Message, "RangeError") {
 		t.Fatalf("want a RangeError, got %q", se.Message)
 	}
+	// Отказ до отсоединения: буфер и его массив остаются целыми.
+	res := mustOK(t, sandbox.Request{Source: `const b = new ArrayBuffer(8); const t = new Uint8Array(b); t[7] = 9;
+try { b.transfer(2**32 + 8) } catch (e) {} [b.byteLength, t.length, t[7]]`})
+	if string(res.Value) != "[8,8,9]" {
+		t.Fatalf("buffer after a refused transfer: %s", res.Value)
+	}
 }
 
 // Атака из ревью: второй запуск на том же экземпляре ищет данные первого
@@ -251,4 +257,12 @@ func TestShapeReallocFailureDoesNotHang(t *testing.T) {
 			t.Fatalf("run with Memory %d did not return", mem)
 		}
 	}
+}
+
+// Прерванная компиляция RegExp — не SyntaxError: скрипт не может поймать
+// её и вернуть значение как ни в чём не бывало.
+func TestInterruptedRegExpCompileIsNotCatchable(t *testing.T) {
+	src := `const p = "[a-z]".repeat(1e7); try { new RegExp(p) } catch (e) { "caught: " + e.name }`
+	err := runBounded(t, context.Background(), sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: 300 * time.Millisecond, Memory: 112 << 20}}, 5*time.Second)
+	wantKind(t, err, sandbox.KindTimeout)
 }

@@ -31,7 +31,8 @@ res, err := engine.Run(ctx, sandbox.Request{
 })
 var se *sandbox.Error
 if errors.As(err, &se) {
-	// se.Kind: syntax, script, timeout, memory, stack, bridge_limit, output_limit, host_abort
+	// se.Kind: syntax, script, timeout, memory, stack, bridge_limit, output_limit, host_abort,
+	// source_limit
 }
 _ = res.Value // JSON результата: значение последнего выражения скрипта
 _ = res.Logs  // console.log
@@ -47,7 +48,7 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
 | JSON | разобранное значение | — |
 | `*sandbox.ToolError` | перехватываемое `Error` с `message` и `code` (тексты до 16 КиБ) | — |
 | любую другую ошибку, в том числе `ctx.Err()` и `sandbox.Abort(err)` | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, исходная ошибка через `errors.Is` |
-| панику | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, причина `*sandbox.HostPanicError` (Go-стек — в поле `Stack`) |
+| панику, в том числе в `Error()` возвращённой ошибки | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, причина `*sandbox.HostPanicError` (Go-стек — в поле `Stack`) |
 
 Отмена `ctx` вызывающего во время запуска даёт `KindTimeout` с причиной `context.Cause(ctx)`, даже если
 отмену увидел тул. Исчерпанный `Limits.Timeout` — `KindTimeout` с причиной `sandbox.ErrScriptTimeout`:
@@ -61,8 +62,18 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
   может из неё выйти; на безопасность это не влияет.
 - `Limits.MaxLogBytes = sandbox.NoLog` — не копить `console.log` (`LogsTruncated` становится `true` при
   первой строке). Каждая строка лога стоит длину + 1 байт предела.
-- `Options.PoolSize: -1` — свежий экземпляр на каждый запуск: память кучи не переходит между запусками.
+- `Limits.MaxSourceBytes` — длина `Source`, по умолчанию 1 МиБ; длиннее — `KindSourceLimit`.
+- `Options.MaxMemoryBytes` — не больше `sandbox.MaxEngineMemory` (512 МиБ).
 - `Request.Now` — от 1970 до 2262 года, иначе `Run` возвращает ошибку запроса.
+
+### Рекомендуемый режим
+
+По умолчанию (`Options.PoolSize` 0) каждый запуск идёт на свежем экземпляре wasm, который закрывается
+после него: если ошибка QuickJS испортит кучу, порча не перейдёт в следующий запуск, а данные одного
+скрипта не останутся в памяти, доступной другому. Цена — создание экземпляра, p95 около 0,2 мс; на
+скрипте средней величины пропускная способность ниже пула на 4–23 %, на `1 + 1` — в 2,5–4,4 раза
+(цифры — `docs/sandbox-results.md`, «Экземпляр на запуск»). Пул включает положительный `PoolSize`;
+экземпляр и тогда закрывается после любого исхода с пределом (память, срок, отмена, обрыв, ловушка).
 
 ## Сборка qjs.wasm
 
