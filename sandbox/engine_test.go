@@ -79,20 +79,27 @@ func TestNoLeaksAcrossRuns(t *testing.T) {
 	host := sandbox.HostFunc(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
 		return args, nil
 	})
-	scripts := []string{
-		`const a = []; for (let i = 0; i < 10000; i++) a.push({i, s: "v" + i}); tools.echo(a.length)`,
-		`throw new Error("x")`,
-		`let a = []; for (;;) a.push(new Array(1e4).fill(1))`,  // отказ по памяти
-		`function f() { return f() } f()`,                      // переполнение стека
-		`while (true) {}`,                                      // прерывание
-		`for (;;) JSON.stringify(new Array(1e5).fill({a: 1}))`, // отказ аллокатора по сроку
-		`Promise.reject(1)`,
+	// Короткий срок — только у сценариев, которые должны в него упереться:
+	// остальные под нагрузкой не должны случайно закрывать экземпляр.
+	const short, long = 20 * time.Millisecond, time.Minute
+	scripts := []struct {
+		src     string
+		timeout time.Duration
+	}{
+		{`const a = []; for (let i = 0; i < 10000; i++) a.push({i, s: "v" + i}); tools.echo(a.length)`, long},
+		{`throw new Error("x")`, long},
+		{`let a = []; for (;;) a.push(new Array(1e4).fill(1))`, long},   // отказ по памяти
+		{`function f() { return f() } f()`, long},                       // переполнение стека
+		{`while (true) {}`, short},                                      // прерывание
+		{`for (;;) JSON.stringify(new Array(1e5).fill({a: 1}))`, short}, // отказ аллокатора по сроку
+		{`Promise.reject(1)`, long},
 	}
 	runAll := func() {
-		for _, src := range scripts {
+		for _, sc := range scripts {
+			src := sc.src
 			_, _ = e.Run(context.Background(), sandbox.Request{
 				Source: src, Tools: []string{"echo"}, Host: host,
-				Limits: sandbox.Limits{Memory: 4 << 20, Timeout: 20 * time.Millisecond},
+				Limits: sandbox.Limits{Memory: 4 << 20, Timeout: sc.timeout},
 			})
 			if leaked := sandbox.LastLeakedBytes(e); leaked != 0 {
 				t.Fatalf("%q left %d bytes of the runtime allocated", src, leaked)
