@@ -1,3 +1,7 @@
 coverage
 .tool-versions
 releases
+
+# Toolchain for sandbox/qjs.wasm and build output
+/.toolchain/
+/sandbox/build/
