@@ -310,19 +310,18 @@ func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, err
 		}
 		ptrs[n] = ptr
 	}
-	defer func() {
-		for _, ptr := range ptrs {
-			_, _ = i.free.Call(bg, uint64(ptr))
-		}
-	}()
-
 	res, err := i.runFn.Call(ctx,
 		uint64(ptrs[0]), uint64(len(p.source)),
 		uint64(ptrs[1]), uint64(len(p.input)),
 		uint64(ptrs[2]), uint64(len(p.tools)),
 		p.limits.Memory, uint64(p.limits.StackBytes), seed)
 	if err != nil {
+		// После ловушки куча гостя может быть испорчена, и sb_free на ней
+		// способен зациклиться: буферы не освобождаем, экземпляр закроет Run.
 		return 0, err
+	}
+	for _, ptr := range ptrs {
+		_, _ = i.free.Call(bg, uint64(ptr))
 	}
 	if r, err := i.peak.Call(bg); err == nil {
 		i.state.usage.PeakMemoryBytes = r[0]

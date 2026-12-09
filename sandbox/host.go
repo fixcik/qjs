@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -123,6 +125,18 @@ func hostCall(ctx context.Context, mod api.Module, stack []uint64) {
 }
 
 func (st *runState) call(name string, args []byte) (int32, []byte) {
+	// Вторая линия защиты, не зависящая от проверок в C: после обрыва, по
+	// истечении срока и для тула вне Request.Tools хост не вызывается.
+	if st.abort != nil {
+		return bridgeAbort, nil
+	}
+	if st.expired() {
+		st.abort = st.timeoutError()
+		return bridgeAbort, nil
+	}
+	if !slices.Contains(st.req.Tools, name) {
+		return st.hostError(fmt.Errorf("sandbox: tools.%s is not in Request.Tools", name))
+	}
 	l := st.limits
 	if st.usage.BridgeCalls >= l.MaxBridgeCalls {
 		return st.abortWith(fmt.Sprintf("bridge call limit %d exceeded", l.MaxBridgeCalls))
@@ -136,7 +150,7 @@ func (st *runState) call(name string, args []byte) (int32, []byte) {
 	}
 	// Аргументы копируются: память модуля может измениться после возврата.
 	callStart := time.Now()
-	res, err := st.req.Host.Call(st.ctx, name, json.RawMessage(append([]byte(nil), args...)))
+	res, err := st.callHost(name, args)
 	st.usage.BridgeDuration += time.Since(callStart)
 	if err != nil {
 		return st.hostError(err)
@@ -150,17 +164,32 @@ func (st *runState) call(name string, args []byte) (int32, []byte) {
 	return bridgeOK, res
 }
 
+// callHost зовёт Host.Call и превращает панику хоста в *HostPanicError:
+// иначе её поймал бы wazero, и Run вернул бы ошибку движка с Go-стеком в
+// тексте, а исправный экземпляр был бы выброшен.
+func (st *runState) callHost(name string, args []byte) (res json.RawMessage, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = nil, &HostPanicError{Value: r, Stack: debug.Stack()}
+		}
+	}()
+	return st.req.Host.Call(st.ctx, name, json.RawMessage(append([]byte(nil), args...)))
+}
+
 // hostError: *ToolError (без Abort) — перехватываемое исключение JS,
 // всё остальное — обрыв.
 func (st *runState) hostError(err error) (int32, []byte) {
 	var ab *abortError
 	var te *ToolError
-	if !errors.As(err, &ab) && errors.As(err, &te) {
+	if !errors.As(err, &ab) && errors.As(err, &te) && te != nil {
 		return st.toolError(te)
 	}
 	cause := err
 	if ab != nil {
 		cause = ab.err
+	}
+	if cause == nil {
+		cause = errAbortWithoutCause
 	}
 	st.abort = &Error{Kind: KindHostAbort, Message: clip([]byte(cause.Error())), cause: cause}
 	return bridgeAbort, nil

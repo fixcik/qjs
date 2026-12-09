@@ -1,6 +1,9 @@
 package sandbox
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrorKind различает причины, по которым скрипт не дал результата.
 type ErrorKind string
@@ -41,6 +44,9 @@ type ToolError struct {
 }
 
 func (e *ToolError) Error() string {
+	if e == nil {
+		return "sandbox: nil *ToolError"
+	}
 	if e.Code == "" {
 		return e.Message
 	}
@@ -56,8 +62,26 @@ func Abort(err error) error {
 
 type abortError struct{ err error }
 
-func (a *abortError) Error() string { return a.err.Error() }
-func (a *abortError) Unwrap() error { return a.err }
+func (a *abortError) Error() string {
+	if a.err == nil {
+		return errAbortWithoutCause.Error()
+	}
+	return a.err.Error()
+}
+
+// errAbortWithoutCause — причина обрыва, если хост вернул Abort(nil) или
+// *ToolError, равный nil.
+var errAbortWithoutCause = errors.New("sandbox: host aborted the run without a cause")
+
+// HostPanicError — причина KindHostAbort, если Host.Call запаниковал. Текст
+// ошибки — только значение паники; Go-стек хоста — в поле Stack.
+type HostPanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *HostPanicError) Error() string { return fmt.Sprintf("host panicked: %v", e.Value) }
+func (a *abortError) Unwrap() error     { return a.err }
 
 // Error — ошибка скрипта или превышение предела.
 type Error struct {

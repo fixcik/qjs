@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 
@@ -42,20 +43,21 @@ func TestWasmImportsAreAllowlisted(t *testing.T) {
 
 // Ловушка или паника в обвязке не ломает движок: экземпляр выбрасывается,
 // следующий запуск идёт на новом.
+// Сбой wasm-вызова (здесь — закрытие модуля по отмене контекста в режиме
+// WithCloseOnContextDone) выбрасывает экземпляр; следующий запуск идёт на новом.
 func TestInstanceIsReplacedAfterFailure(t *testing.T) {
-	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 1})
+	e, err := sandbox.NewEngineCloseOnContextDone(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close(context.Background())
 
-	boom := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
-		panic("host bug")
-	})
-	_, err = e.Run(context.Background(), sandbox.Request{Source: `tools.x()`, Tools: []string{"x"}, Host: boom})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = e.Run(ctx, sandbox.Request{Source: `for (;;) {}`, Limits: sandbox.Limits{Timeout: time.Hour}})
 	var se *sandbox.Error
-	if err == nil || errors.As(err, &se) || !strings.Contains(err.Error(), "host bug") {
-		t.Fatalf("want engine error mentioning the panic, got %v", err)
+	if err == nil || errors.As(err, &se) {
+		t.Fatalf("want an engine error, got %v", err)
 	}
 	res, err := e.Run(context.Background(), sandbox.Request{Source: `1 + 1`})
 	if err != nil || string(res.Value) != "2" {

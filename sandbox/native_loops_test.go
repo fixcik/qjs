@@ -65,7 +65,7 @@ func TestDeadlineStopsNativeLoopsOverLength(t *testing.T) {
 }
 
 func TestCancelStopsNativeLoopsOverLength(t *testing.T) {
-	for _, src := range nativeLoops[:6] {
+	for _, src := range nativeLoops {
 		t.Run(src, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()

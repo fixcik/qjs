@@ -80,7 +80,9 @@ func TestCancelledContextIsTimeout(t *testing.T) {
 // Limits.Timeout ограничивает время исполнения JS: ожидание хоста не
 // считается, даже если по стене запуск идёт дольше срока.
 func TestTimeoutExcludesHostCallTime(t *testing.T) {
-	const timeout = 50 * time.Millisecond
+	// Срок с запасом: JS-часть скрипта — микросекунды, но на медленном CI с -race
+	// её не должно хватить до срока.
+	const timeout = 300 * time.Millisecond
 	slow := sandbox.HostFunc(func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
 		// Медленный тул: ответ приходит позже срока скрипта.
 		select {

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -80,5 +81,42 @@ func TestClipKeepsUTF8(t *testing.T) {
 	s = clip([]byte("a" + strings.Repeat("я", maxErrorText)))
 	if len(s) != maxErrorText-1 {
 		t.Fatalf("want the partial rune dropped, len %d", len(s))
+	}
+}
+
+// Проверки моста в Go не полагаются на C: после обрыва, по истечении срока
+// и для тула вне Request.Tools Host.Call не вызывается.
+func TestBridgeGuardsSkipHostCall(t *testing.T) {
+	var calls int
+	host := HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		calls++
+		return json.RawMessage(`1`), nil
+	})
+	newState := func() *runState {
+		return &runState{ctx: context.Background(), req: &Request{Tools: []string{"x"}, Host: host}, limits: DefaultLimits, start: time.Now()}
+	}
+
+	st := newState()
+	st.abort = &Error{Kind: KindHostAbort, Message: "earlier"}
+	if code, _ := st.call("x", []byte("null")); code != bridgeAbort {
+		t.Fatalf("after an abort: want bridgeAbort, got %d", code)
+	}
+
+	st = newState()
+	st.start = time.Now().Add(-time.Hour)
+	if code, _ := st.call("x", []byte("null")); code != bridgeAbort || st.abort == nil || st.abort.Kind != KindTimeout {
+		t.Fatalf("after the deadline: want a timeout abort, got %d %v", code, st.abort)
+	}
+
+	st = newState()
+	if code, _ := st.call("y", []byte("null")); code != bridgeAbort || st.abort == nil || st.abort.Kind != KindHostAbort {
+		t.Fatalf("unknown tool: want a host abort, got %d %v", code, st.abort)
+	}
+
+	if calls != 0 {
+		t.Fatalf("Host.Call ran %d times", calls)
+	}
+	if code, _ := newState().call("x", []byte("null")); code != bridgeOK || calls != 1 {
+		t.Fatalf("a normal call must reach the host: code %d, calls %d", code, calls)
 	}
 }
