@@ -2,10 +2,12 @@
 # Воспроизводимая сборка sandbox/qjs.wasm из QuickJS-ng (подмодуль qjswasm/quickjs)
 # и sandbox/csrc/sandbox.c.
 #
-# Инструменты закреплены версиями и контрольными суммами ниже. Если их нет
-# в $TOOLCHAIN_DIR (по умолчанию .toolchain/ в корне репозитория), скрипт
-# скачивает релизы с GitHub в новую пустую папку, сверяет sha256 и только
-# потом распаковывает. Прав администратора не требуется.
+# Инструменты закреплены версиями и контрольными суммами ниже. Архивы релизов
+# кэшируются в $TOOLCHAIN_DIR/cache (по умолчанию .toolchain/ в корне
+# репозитория); нет архива — скрипт скачивает его с GitHub в новую пустую
+# папку. Перед каждой сборкой сумма архива сверяется заново, и инструменты
+# распаковываются из него в чистую sandbox/build/toolchain: ничего из
+# распакованного ранее не исполняется. Прав администратора не требуется.
 set -euo pipefail
 
 WASI_SDK_VERSION=34.0
@@ -67,7 +69,7 @@ sha256() {
 
 # fetch <url> <sha256> <dest-dir>: берёт архив из кэша $TOOLCHAIN_DIR/cache
 # или скачивает его в новую пустую папку, сверяет сумму и распаковывает
-# в dest-dir. Содержимое архива не исполняется до сверки суммы.
+# в пустой dest-dir.
 fetch() {
   local url=$1 want=$2 dest=$3 name cached dl got
   name=$(basename "$url")
@@ -83,10 +85,8 @@ fetch() {
   got=$(sha256 "$cached")
   if [[ "$got" != "$want" ]]; then
     echo "checksum mismatch for $name: got $got, want $want" >&2
-    rm -f "$cached"
     exit 1
   fi
-  rm -rf "$dest"
   mkdir -p "$dest"
   tar -xzf "$cached" -C "$dest" --strip-components=1
 }
@@ -94,18 +94,14 @@ fetch() {
 ensure_tools() {
   local plat bplat
   plat=$(host_platform)
-  WASI_SDK="$TOOLCHAIN_DIR/wasi-sdk-$WASI_SDK_VERSION"
-  if [[ ! -x "$WASI_SDK/bin/clang" ]]; then
-    fetch "https://github.com/WebAssembly/wasi-sdk/releases/download/$WASI_SDK_TAG/wasi-sdk-$WASI_SDK_VERSION-$plat.tar.gz" \
-      "$(wasi_sdk_sha256 "$plat")" "$WASI_SDK"
-  fi
+  WASI_SDK="$BUILD/toolchain/wasi-sdk"
+  fetch "https://github.com/WebAssembly/wasi-sdk/releases/download/$WASI_SDK_TAG/wasi-sdk-$WASI_SDK_VERSION-$plat.tar.gz" \
+    "$(wasi_sdk_sha256 "$plat")" "$WASI_SDK"
   bplat=$plat
   [[ "$plat" == arm64-linux ]] && bplat=aarch64-linux
-  BINARYEN="$TOOLCHAIN_DIR/binaryen-$BINARYEN_VERSION"
-  if [[ ! -x "$BINARYEN/bin/wasm-opt" ]]; then
-    fetch "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-$bplat.tar.gz" \
-      "$(binaryen_sha256 "$bplat")" "$BINARYEN"
-  fi
+  BINARYEN="$BUILD/toolchain/binaryen"
+  fetch "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-$bplat.tar.gz" \
+    "$(binaryen_sha256 "$bplat")" "$BINARYEN"
 }
 
 ensure_quickjs() {
@@ -125,7 +121,6 @@ ensure_quickjs() {
 }
 
 build() {
-  rm -rf "$BUILD"
   mkdir -p "$BUILD/src"
   local q="$REPO/qjswasm/quickjs"
   cp "$q"/{quickjs.c,quickjs.h,quickjs-atom.h,quickjs-opcode.h,quickjs-c-atomics.h} "$BUILD/src/"
@@ -139,7 +134,7 @@ build() {
     --target=wasm32-wasip1 --sysroot="$WASI_SDK/share/wasi-sysroot"
     -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS -DSANDBOX_PROPERTY_POLL
     -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS
-    -fno-ident -ffile-prefix-map="$BUILD/src"=. -Wno-everything
+    -fno-ident -ffile-prefix-map="$BUILD/src"=. -ffile-prefix-map="$BUILD/toolchain"=/toolchain -Wno-everything
   )
   local objs=()
   for f in quickjs cutils dtoa libregexp libunicode sandbox; do
@@ -156,6 +151,7 @@ build() {
   echo "built $OUT sha256=$(sha256 "$OUT") size=$(wc -c < "$OUT" | tr -d ' ')"
 }
 
+rm -rf "$BUILD"
 ensure_quickjs
 ensure_tools
 build
