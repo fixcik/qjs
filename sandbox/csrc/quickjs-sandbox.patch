@@ -9,7 +9,96 @@
      rt->stack_limit = 0; /* no limit */
  #else
      if (rt->stack_size == 0) {
-@@ -16240,6 +16240,11 @@
+@@ -8342,6 +8342,12 @@
+     int ret;
+     JSValue obj1;
+ 
++#ifdef SANDBOX_PROPERTY_POLL
++    /* Встроенные циклы по length (indexOf, join, concat…) идут через эти
++       функции без интерпретатора; опрос здесь их прерывает. */
++    if (js_poll_interrupts(ctx))
++        return -1;
++#endif
+     if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
+         return false;
+     p = JS_VALUE_GET_OBJ(obj);
+@@ -8483,6 +8489,12 @@
+     JSValue ret;
+     uint32_t tag;
+ 
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx)) {
++        JS_FreeValue(ctx, prop);
++        return JS_EXCEPTION;
++    }
++#endif
+     tag = JS_VALUE_GET_TAG(this_obj);
+     if (likely(tag == JS_TAG_OBJECT)) {
+         if (JS_VALUE_GET_TAG(prop) == JS_TAG_INT) {
+@@ -8535,6 +8547,12 @@
+     JSAtom prop;
+     int present;
+ 
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx)) {
++        *pval = JS_EXCEPTION;
++        return -1;
++    }
++#endif
+     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
+                (uint64_t)idx <= INT32_MAX)) {
+         /* fast path for array and typed array access */
+@@ -8565,6 +8583,10 @@
+     JSAtom prop;
+     JSValue val;
+ 
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx))
++        return JS_EXCEPTION;
++#endif
+     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
+                (uint64_t)idx <= INT32_MAX)) {
+         /* fast path for array and typed array access */
+@@ -9200,6 +9222,13 @@
+ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
+                                JSValue prop, JSValue val, int flags)
+ {
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx)) {
++        JS_FreeValue(ctx, prop);
++        JS_FreeValue(ctx, val);
++        return -1;
++    }
++#endif
+     if (likely(JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+                JS_VALUE_GET_TAG(prop) == JS_TAG_INT)) {
+         JSObject *p;
+@@ -9359,7 +9388,13 @@
+         /* fast path for fast arrays */
+         return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val,
+                                    JS_PROP_THROW);
++    }
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx)) {
++        JS_FreeValue(ctx, val);
++        return -1;
+     }
++#endif
+     prop = JS_NewAtomInt64(ctx, idx);
+     if (prop == JS_ATOM_NULL) {
+         JS_FreeValue(ctx, val);
+@@ -10268,6 +10303,10 @@
+     JSObject *p;
+     int res;
+ 
++#ifdef SANDBOX_PROPERTY_POLL
++    if (js_poll_interrupts(ctx))
++        return -1;
++#endif
+     obj1 = JS_ToObject(ctx, obj);
+     if (JS_IsException(obj1))
+         return -1;
+@@ -16240,6 +16279,11 @@
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }

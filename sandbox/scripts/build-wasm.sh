@@ -137,7 +137,7 @@ build() {
   local cc="$WASI_SDK/bin/clang"
   local cflags=(
     --target=wasm32-wasip1 --sysroot="$WASI_SDK/share/wasi-sysroot"
-    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS
+    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS -DSANDBOX_PROPERTY_POLL
     -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS
     -fno-ident -ffile-prefix-map="$BUILD/src"=. -Wno-everything
   )
