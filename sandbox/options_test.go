@@ -3,6 +3,7 @@ package sandbox_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -70,8 +71,16 @@ func TestEmptyLogLinesAreBounded(t *testing.T) {
 	}
 }
 
+// По умолчанию (PoolSize 0) и при PoolSize < 0 каждый запуск идёт на свежем
+// экземпляре.
 func TestFreshInstancePerRun(t *testing.T) {
-	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: -1})
+	for _, size := range []int{0, -1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) { testFreshInstancePerRun(t, size) })
+	}
+}
+
+func testFreshInstancePerRun(t *testing.T, poolSize int) {
+	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: poolSize})
 	if err != nil {
 		t.Fatal(err)
 	}
