@@ -66,8 +66,9 @@ func TestParallelRunsDoNotInterfere(t *testing.T) {
 	}
 }
 
-// Много запусков подряд на одном экземпляре: рантайм освобождается целиком,
-// экземпляр не пересоздаётся, линейная память не растёт после прогрева.
+// Много запусков подряд: рантайм освобождается целиком; экземпляр
+// пересоздаётся только после исходов с пределом (память, срок), линейная
+// память переиспользуемого экземпляра не растёт после прогрева.
 func TestNoLeaksAcrossRuns(t *testing.T) {
 	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 1})
 	if err != nil {
@@ -108,7 +109,8 @@ func TestNoLeaksAcrossRuns(t *testing.T) {
 	if got := sandbox.MemoryPages(e); got != pagesAfterWarmup {
 		t.Fatalf("linear memory grew from %d to %d pages", pagesAfterWarmup, got)
 	}
-	if n := sandbox.InstancesCreated(e); n != 1 {
-		t.Fatalf("want a single reused instance, %d were created", n)
+	// Три сценария из семи упираются в предел и закрывают экземпляр.
+	if n := sandbox.InstancesCreated(e); n != 1+3*55 {
+		t.Fatalf("want %d instances, %d were created", 1+3*55, n)
 	}
 }

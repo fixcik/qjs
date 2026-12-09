@@ -60,23 +60,23 @@ func TestDeadlineStopsLongStringOperations(t *testing.T) {
 // Заполнение буфера мелкими кусками (padStart, repeat) без выделений между
 // ростами: при большом пределе памяти без опроса шло бы секунды после срока.
 func TestDeadlineStopsLargeBufferFills(t *testing.T) {
-	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 1, MaxMemoryBytes: 1 << 30})
+	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 1, MaxMemoryBytes: 512 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close(context.Background())
 	for _, src := range []string{
-		`"a".padStart(8e8, "bc").length`,
-		`"a".padEnd(8e8).length`,
-		`"ab".repeat(4e8).length`,
-		`"x".repeat(8e8).length`,
+		`"a".padStart(4.5e8, "bc").length`,
+		`"a".padEnd(4.5e8).length`,
+		`"ab".repeat(2.25e8).length`,
+		`"x".repeat(4.5e8).length`,
 	} {
 		t.Run(src, func(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				_, err := e.Run(context.Background(), sandbox.Request{
 					Source: src,
-					Limits: sandbox.Limits{Timeout: 50 * time.Millisecond, Memory: 900 << 20},
+					Limits: sandbox.Limits{Timeout: 50 * time.Millisecond, Memory: 496 << 20},
 				})
 				done <- err
 			}()

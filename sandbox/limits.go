@@ -28,6 +28,8 @@ type Limits struct {
 	// длину + 1 байт); лишнее отбрасывается. 0 — умолчание, отрицательное
 	// значение (NoLog) — лог не копится вовсе.
 	MaxLogBytes int
+	// MaxSourceBytes — длина текста скрипта в байтах.
+	MaxSourceBytes int
 }
 
 // MaxStackBytes — верхняя граница Limits.StackBytes. Теневой стек C в
@@ -48,6 +50,7 @@ var DefaultLimits = Limits{
 	MaxBridgeResultBytes: 1 << 20,
 	MaxResultBytes:       1 << 20,
 	MaxLogBytes:          64 << 10,
+	MaxSourceBytes:       1 << 20,
 }
 
 func (l Limits) withDefaults() Limits {
@@ -72,6 +75,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxResultBytes > 0 {
 		d.MaxResultBytes = l.MaxResultBytes
+	}
+	if l.MaxSourceBytes > 0 {
+		d.MaxSourceBytes = l.MaxSourceBytes
 	}
 	if l.MaxLogBytes != 0 {
 		d.MaxLogBytes = l.MaxLogBytes

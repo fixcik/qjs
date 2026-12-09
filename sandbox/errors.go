@@ -28,6 +28,8 @@ const (
 	// KindHostAbort — Host.Call вернул ошибку, отличную от *ToolError: скрипт
 	// не может её перехватить, запуск прерван, причина — в Unwrap.
 	KindHostAbort ErrorKind = "host_abort"
+	// KindSourceLimit — текст скрипта длиннее Limits.MaxSourceBytes.
+	KindSourceLimit ErrorKind = "source_limit"
 )
 
 // ErrScriptTimeout — причина KindTimeout, когда исчерпан Limits.Timeout

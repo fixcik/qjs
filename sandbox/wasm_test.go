@@ -41,10 +41,10 @@ func TestWasmImportsAreAllowlisted(t *testing.T) {
 	}
 }
 
-// Ловушка или паника в обвязке не ломает движок: экземпляр выбрасывается,
-// следующий запуск идёт на новом.
 // Сбой wasm-вызова (здесь — закрытие модуля по отмене контекста в режиме
-// WithCloseOnContextDone) выбрасывает экземпляр; следующий запуск идёт на новом.
+// WithCloseOnContextDone) выбрасывает экземпляр; следующий запуск идёт на
+// новом. Причина известна (контекст отменён), поэтому это исход срока, а не
+// сбой движка.
 func TestInstanceIsReplacedAfterFailure(t *testing.T) {
 	e, err := sandbox.NewEngineCloseOnContextDone(context.Background())
 	if err != nil {
@@ -55,9 +55,8 @@ func TestInstanceIsReplacedAfterFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err = e.Run(ctx, sandbox.Request{Source: `for (;;) {}`, Limits: sandbox.Limits{Timeout: time.Hour}})
-	var se *sandbox.Error
-	if err == nil || errors.As(err, &se) {
-		t.Fatalf("want an engine error, got %v", err)
+	if se := wantKind(t, err, sandbox.KindTimeout); !errors.Is(se, context.DeadlineExceeded) {
+		t.Fatalf("want the context cause, got %v", err)
 	}
 	res, err := e.Run(context.Background(), sandbox.Request{Source: `1 + 1`})
 	if err != nil || string(res.Value) != "2" {

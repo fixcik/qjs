@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -32,6 +33,13 @@ const (
 	stInternal    = 7
 )
 
+// Флаги sb_flags (csrc/sandbox.c).
+const (
+	flagOOM      = 1
+	flagAborted  = 2
+	flagTimedOut = 4
+)
+
 // Options — настройки движка.
 type Options struct {
 	// PoolSize — сколько простаивающих экземпляров держать для повторного
@@ -44,6 +52,7 @@ type Options struct {
 	// MaxMemoryBytes — предел линейной памяти одного экземпляра wasm
 	// (куча QuickJS, теневой стек 2 МиБ, служебные данные). По умолчанию 128 МиБ.
 	// Limits.Memory запроса не может быть больше MaxMemoryBytes - 16 МиБ.
+	// Больше MaxEngineMemory нельзя: см. её описание.
 	MaxMemoryBytes uint64
 
 	// closeOnContextDone включает WithCloseOnContextDone у wazero; нужен
@@ -55,6 +64,13 @@ const (
 	wasmPageSize       = 64 << 10
 	reservedWasmMemory = 16 << 20
 )
+
+// MaxEngineMemory — верхняя граница Options.MaxMemoryBytes. Размеры в
+// QuickJS считаются в 32-битном size_t; проверка умножений размеров
+// (docs/sandbox-spec.md, «Переполнение размеров на wasm32») пройдена
+// только для кучи меньше 512 МиБ, где массив или строка длиной 2^29
+// не помещаются.
+const MaxEngineMemory = 512 << 20
 
 // Engine держит скомпилированный модуль и пул экземпляров. Безопасен для
 // одновременного использования.
@@ -83,8 +99,8 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 	if opts.MaxMemoryBytes == 0 {
 		opts.MaxMemoryBytes = 128 << 20
 	}
-	if opts.MaxMemoryBytes <= reservedWasmMemory {
-		return nil, fmt.Errorf("sandbox: MaxMemoryBytes must exceed %d", reservedWasmMemory)
+	if opts.MaxMemoryBytes <= reservedWasmMemory || opts.MaxMemoryBytes > MaxEngineMemory {
+		return nil, fmt.Errorf("sandbox: MaxMemoryBytes must be in (%d, %d]", reservedWasmMemory, MaxEngineMemory)
 	}
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(uint32(opts.MaxMemoryBytes / wasmPageSize)).
@@ -135,6 +151,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	p, err := e.prepare(req)
 	if err != nil {
+		var se *Error
+		if errors.As(err, &se) {
+			return Result{Error: se}, se
+		}
 		return Result{}, err
 	}
 	if ctx.Err() != nil {
@@ -157,12 +177,19 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		// Ловушка wasm или сбой обвязки: состояние экземпляра неизвестно.
 		inst.close()
+		if te := st.trapError(inst.flags); te != nil {
+			// Ловушка при поднятом флаге предела — его исход: например,
+			// недосмотренный отказ выделения в C.
+			return Result{Error: te, Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage}, te
+		}
 		return Result{}, fmt.Errorf("sandbox: run: %w", err)
 	}
 	e.lastLeaked.Store(inst.leaked)
 	e.lastAllocPolls.Store(inst.allocPolls)
-	if inst.leaked != 0 {
-		// Рантайм освободился не целиком: экземпляр больше не используем.
+	if inst.leaked != 0 || inst.flags != 0 {
+		// Рантайм освободился не целиком, или запуск упёрся в предел,
+		// срок или обрыв: пути отказа в C проверены хуже обычных, поэтому
+		// экземпляр больше не используем.
 		inst.close()
 	} else {
 		e.release(inst)
@@ -198,6 +225,11 @@ func (e *Engine) prepare(req Request) (prepared, error) {
 	} else if !json.Valid(p.input) {
 		return p, errors.New("sandbox: Input is not valid JSON")
 	}
+	if len(req.Source) > p.limits.MaxSourceBytes {
+		// Разбор и компиляция идут без срока дольше всего остального;
+		// предел на длину текста ограничивает их заранее.
+		return p, &Error{Kind: KindSourceLimit, Message: fmt.Sprintf("source exceeds %d bytes", p.limits.MaxSourceBytes)}
+	}
 	if req.AsFunction {
 		// Обёртка на той же первой строке: номера строк в стеке и в
 		// синтаксических ошибках не сдвигаются (сдвигается только колонка
@@ -212,7 +244,8 @@ func (e *Engine) prepare(req Request) (prepared, error) {
 func encodeTools(names []string) ([]byte, error) {
 	var b strings.Builder
 	for _, n := range names {
-		if n == "" || strings.IndexByte(n, 0) >= 0 {
+		// Неверный UTF-8 JS заменил бы на U+FFFD, и разные имена совпали бы.
+		if n == "" || strings.IndexByte(n, 0) >= 0 || !utf8.ValidString(n) {
 			return nil, fmt.Errorf("sandbox: invalid tool name %q", n)
 		}
 		b.WriteString(n)
@@ -245,17 +278,19 @@ func (e *Engine) release(inst *instance) {
 
 // instance — экземпляр модуля wasm. Используется одним запуском за раз.
 type instance struct {
-	mod   api.Module
-	alloc api.Function
-	free  api.Function
-	runFn api.Function
-	peak  api.Function
-	leak  api.Function
-	polls api.Function
-	state *runState
+	mod     api.Module
+	alloc   api.Function
+	free    api.Function
+	runFn   api.Function
+	peak    api.Function
+	leak    api.Function
+	polls   api.Function
+	flagsFn api.Function
+	state   *runState
 
 	leaked     uint64
 	allocPolls uint32
+	flags      uint32 // sb_flags последнего запуска
 }
 
 func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModule) (*instance, error) {
@@ -274,6 +309,7 @@ func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModul
 	inst.peak = mod.ExportedFunction("sb_peak")
 	inst.leak = mod.ExportedFunction("sb_leaked")
 	inst.polls = mod.ExportedFunction("sb_alloc_polls")
+	inst.flagsFn = mod.ExportedFunction("sb_flags")
 	return inst, nil
 }
 
@@ -315,6 +351,10 @@ func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, err
 		uint64(ptrs[1]), uint64(len(p.input)),
 		uint64(ptrs[2]), uint64(len(p.tools)),
 		p.limits.Memory, uint64(p.limits.StackBytes), seed)
+	i.flags = 0
+	if r, ferr := i.flagsFn.Call(bg); ferr == nil {
+		i.flags = uint32(r[0])
+	}
 	if err != nil {
 		// После ловушки куча гостя может быть испорчена, и sb_free на ней
 		// способен зациклиться: буферы не освобождаем, экземпляр закроет Run.

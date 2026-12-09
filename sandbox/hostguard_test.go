@@ -52,8 +52,9 @@ func TestHostPanicIsAbort(t *testing.T) {
 	if err != nil || string(res.Value) != "2" {
 		t.Fatalf("next run: %s %v", res.Value, err)
 	}
-	if n := sandbox.InstancesCreated(e); n != 1 {
-		t.Fatalf("the instance must survive a host panic, %d were created", n)
+	// Обрыв — исход с пределом: экземпляр закрывается.
+	if n := sandbox.InstancesCreated(e); n != 2 {
+		t.Fatalf("the instance must be replaced after a host abort, %d were created", n)
 	}
 }
 

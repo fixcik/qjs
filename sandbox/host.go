@@ -178,7 +178,16 @@ func (st *runState) callHost(name string, args []byte) (res json.RawMessage, err
 
 // hostError: *ToolError (без Abort) — перехватываемое исключение JS,
 // всё остальное — обрыв.
-func (st *runState) hostError(err error) (int32, []byte) {
+func (st *runState) hostError(err error) (code int32, payload []byte) {
+	// errors.As и Error() зовут методы ошибки хоста: паника в них (например,
+	// у типизированного nil) — такой же обрыв, как паника Host.Call.
+	defer func() {
+		if r := recover(); r != nil {
+			hp := &HostPanicError{Value: r, Stack: debug.Stack()}
+			st.abort = &Error{Kind: KindHostAbort, Message: "host error value panicked", cause: hp}
+			code, payload = bridgeAbort, nil
+		}
+	}()
 	var ab *abortError
 	var te *ToolError
 	if !errors.As(err, &ab) && errors.As(err, &te) && te != nil {
@@ -334,6 +343,22 @@ func (st *runState) timeoutError() *Error {
 		return &Error{Kind: KindTimeout, Message: cause.Error(), cause: cause}
 	}
 	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("JS execution time limit of %v exceeded", st.limits.Timeout), cause: ErrScriptTimeout}
+}
+
+// trapError — исход ловушки wasm по флагам sb_flags и часам Go; nil — сбой
+// движка без известной причины.
+func (st *runState) trapError(flags uint32) *Error {
+	switch {
+	case st.ctx.Err() != nil:
+		return st.timeoutError()
+	case st.abort != nil:
+		return st.abort
+	case flags&flagOOM != 0:
+		return &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.Memory)}
+	case flags&flagTimedOut != 0 || st.jsTime() > st.limits.Timeout:
+		return st.timeoutError()
+	}
+	return nil
 }
 
 // putUint64 пишет v в память модуля (little-endian).

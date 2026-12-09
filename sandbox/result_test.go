@@ -120,3 +120,37 @@ func TestBridgeGuardsSkipHostCall(t *testing.T) {
 		t.Fatalf("a normal call must reach the host: code %d, calls %d", code, calls)
 	}
 }
+
+// Ловушка wasm при поднятом флаге предела — исход этого предела, а не сбой
+// движка; без флагов и без истёкшего срока — сбой движка.
+func TestTrapClassification(t *testing.T) {
+	newState := func() *runState {
+		return &runState{ctx: context.Background(), req: &Request{}, limits: DefaultLimits, start: time.Now()}
+	}
+	if e := newState().trapError(flagOOM); e == nil || e.Kind != KindMemory {
+		t.Fatalf("oom flag: want memory, got %v", e)
+	}
+	if e := newState().trapError(flagTimedOut); e == nil || e.Kind != KindTimeout {
+		t.Fatalf("deadline flag: want timeout, got %v", e)
+	}
+	late := newState()
+	late.start = time.Now().Add(-2 * DefaultLimits.Timeout)
+	if e := late.trapError(0); e == nil || e.Kind != KindTimeout {
+		t.Fatalf("expired budget: want timeout, got %v", e)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := newState()
+	cancelled.ctx = ctx
+	if e := cancelled.trapError(flagOOM); e == nil || e.Kind != KindTimeout || !errors.Is(e, context.Canceled) {
+		t.Fatalf("cancelled: want timeout with context.Canceled, got %v", e)
+	}
+	aborted := newState()
+	aborted.hostError(errors.New("stop"))
+	if e := aborted.trapError(flagAborted); e == nil || e.Kind != KindHostAbort {
+		t.Fatalf("host abort: want host_abort, got %v", e)
+	}
+	if e := newState().trapError(0); e != nil {
+		t.Fatalf("no flags: want an engine failure, got %v", e)
+	}
+}
