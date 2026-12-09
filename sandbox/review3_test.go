@@ -204,3 +204,23 @@ func TestDeadlineStopsCompilation(t *testing.T) {
 		})
 	}
 }
+
+// Сортировка типизированного массива без функции сравнения целиком на C:
+// 1,3·10^7 чисел — около 2,5 с. Срок истекает во время сортировки и
+// останавливает её (до исправления — после её конца).
+func TestDeadlineStopsTypedArraySort(t *testing.T) {
+	src := `const a = new Float64Array(1.3e7);
+for (let i = 0; i < a.length; i++) a[i] = (i * 2654435761) % 1000003;
+for (;;) { a.sort(); a.reverse() }`
+	limit := 4500 * time.Millisecond
+	start := time.Now()
+	err := runBounded(t, context.Background(), sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: limit, Memory: 112 << 20}}, 20*time.Second)
+	wantKind(t, err, sandbox.KindTimeout)
+	if over := time.Since(start) - limit; over > time.Second {
+		t.Fatalf("sort overshot the limit by %v", over)
+	}
+	res := mustOK(t, sandbox.Request{Source: `const a = new Float64Array([3, -1, 2.5, NaN, -0, 0]); a.sort(); Array.from(a).map(String).join()`})
+	if string(res.Value) != `"-1,0,0,2.5,3,NaN"` {
+		t.Fatalf("sort result %s", res.Value)
+	}
+}

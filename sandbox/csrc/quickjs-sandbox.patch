@@ -14,10 +14,12 @@
  #define JS_SHORT_BIG_INT_MIN INT32_MIN
  #define JS_SHORT_BIG_INT_MAX INT32_MAX
  
-@@ -1681,15 +1687,34 @@
+@@ -1679,7 +1685,18 @@
+ char *js_strdup(JSContext *ctx, const char *str)
+ {
      return js_strndup(ctx, str, strlen(str));
- }
- 
++}
++
 +#ifdef SANDBOX_SIZE_CHECKS
 +/* Размер массива из n элементов по elem байт. При переполнении size_t
 + * (в wasm32 он 32-битный) — SIZE_MAX: такой запрос аллокатор отвергает как
@@ -26,12 +28,12 @@
 +static inline size_t sandbox_array_bytes(uint64_t n, size_t elem)
 +{
 +    return n > SIZE_MAX / elem ? SIZE_MAX : (size_t)(n * elem);
-+}
+ }
 +#endif
-+
+ 
  static no_inline int js_realloc_array(JSContext *ctx, void **parray,
                                        int elem_size, int *psize, int req_size)
- {
+@@ -1687,9 +1704,17 @@
      int new_size;
      size_t slack;
      void *new_array;
@@ -301,15 +303,17 @@
          return call_func(caller_ctx, func_obj, this_obj, argc,
                           argv, flags);
      }
-@@ -20760,6 +20897,20 @@
+@@ -20758,8 +20895,22 @@
+ 
+     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
          JS_ThrowStackOverflow(s->ctx);
-         return -1;
-     }
++        return -1;
++    }
 +#ifdef SANDBOX_STRING_POLL
 +    /* Разбор длинного текста иначе не видит срока: опрашиваем на каждой
 +     * лексеме (счётчик прерываний дешёвый). */
 +    if (js_poll_interrupts(s->ctx))
-+        return -1;
+         return -1;
 +#endif
 +#ifdef SANDBOX_SIZE_CHECKS
 +    /* После отказа выделения байткод и метки недописаны (new_label
@@ -317,7 +321,7 @@
 +    if (s->cur_func && dbuf_error(&s->cur_func->byte_code)) {
 +        JS_ThrowOutOfMemory(s->ctx);
 +        return -1;
-+    }
+     }
 +#endif
  
      free_token(s, &s->token);
@@ -458,10 +462,11 @@
              with_idx = define_var(s, s->cur_func, JS_ATOM__with_,
                                    JS_VAR_DEF_WITH);
              if (with_idx < 0)
-@@ -33584,6 +33756,15 @@
+@@ -33583,6 +33755,15 @@
+     int stack_size, scope, idx;
      int function_size, byte_code_offset, cpool_offset;
      int closure_var_offset, vardefs_offset;
- 
++
 +#ifdef SANDBOX_SIZE_CHECKS
 +    /* Байткод разбора недописан после отказа выделения: resolve_variables
 +     * и resolve_labels читали бы обрезанные инструкции и метки -1. */
@@ -470,10 +475,9 @@
 +        goto fail;
 +    }
 +#endif
-+
+ 
      /* recompute scope linkage */
      for (scope = 0; scope < fd->scope_count; scope++) {
-         fd->scopes[scope].first = -1;
 @@ -33636,6 +33817,13 @@
          if (JS_IsException(func_obj))
              goto fail;
@@ -580,18 +584,19 @@
          }
      }
      JS_FreeValue(ctx, str);
-@@ -44406,6 +44610,11 @@
+@@ -44406,7 +44610,12 @@
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
                                  ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
      js_free(ctx, buf);
 +#ifdef SANDBOX_SIZE_CHECKS
 +    /* js_realloc_rt исключения не бросает: без него JS_EXCEPTION пуст. */
-+    if (out_len < 0)
+     if (out_len < 0)
 +        return JS_ThrowOutOfMemory(ctx);
 +#endif
-     if (out_len < 0)
++    if (out_len < 0)
          return JS_EXCEPTION;
      val = JS_NewUTF32String(ctx, out_buf, out_len);
+     js_free(ctx, out_buf);
 @@ -45279,6 +45488,14 @@
                                    sizeof(error_msg), str, len, re_flags, ctx);
      JS_FreeCString(ctx, str);
@@ -667,11 +672,10 @@
          c = string_get(p, i);
          if (c == '%') {
              if (i + 6 <= len
-@@ -53304,7 +53545,48 @@
- {
+@@ -53305,6 +53546,47 @@
      return js_thisBigIntValue(ctx, this_val);
  }
-+
+ 
 +#ifdef SANDBOX_SIZE_CHECKS
 +/* asUintN по модулю 2^bits для любого знака. Исходный код возвращал
 + * отрицательное число без изменений, если bits не меньше его длины
@@ -683,7 +687,7 @@
 +    JSBigInt *p, *r;
 +    js_limb_t ext;
 +    int len, i, rem;
- 
++
 +    if (JS_VALUE_GET_TAG(a) == JS_TAG_SHORT_BIG_INT)
 +        p = js_bigint_set_short(&buf, a);
 +    else
@@ -761,7 +765,38 @@
      return js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
                                          JS_CLASS_ARRAY_BUFFER,
                                          bs, abuf->free_func,
-@@ -55857,7 +56163,11 @@
+@@ -55723,7 +56029,30 @@
+     JSValueConst cmp;
+     JSValue (*getfun)(JSContext *ctx, const void *a);
+     int elt_size;
++#ifdef SANDBOX_STRING_POLL
++    int (*sandbox_cmp)(const void *a, const void *b, void *opaque);
++    uint32_t sandbox_calls;
++#endif
+ };
++
++#ifdef SANDBOX_STRING_POLL
++/* Сортировка без функции сравнения целиком на C и при 5·10^7 элементов
++ * идёт секунды. Сравнение опрашивает срок; после прерывания все элементы
++ * «равны», и трёхчастное разбиение rqsort заканчивает каждый оставшийся
++ * отрезок за один линейный проход. */
++static int sandbox_TA_cmp(const void *a, const void *b, void *opaque)
++{
++    struct TA_sort_context *psc = opaque;
++    if (psc->exception)
++        return 0;
++    if ((++psc->sandbox_calls & 0xffff) == 0 && lre_check_timeout(psc->ctx)) {
++        psc->exception = 1;
++        JS_ThrowInterrupted(psc->ctx);
++        return 0;
++    }
++    return psc->sandbox_cmp(a, b, opaque);
++}
++#endif
+ 
+ static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
+     struct TA_sort_context *psc = opaque;
+@@ -55857,7 +56186,11 @@
              size_t i, j;
  
              /* XXX: a stable sort would use less memory */
@@ -773,6 +808,18 @@
              if (!array_idx)
                  return JS_EXCEPTION;
              for(i = 0; i < len; i++)
+@@ -55912,6 +56245,11 @@
+         done:
+             js_free(ctx, array_idx);
+         } else {
++#ifdef SANDBOX_STRING_POLL
++            tsc.sandbox_cmp = cmpfun;
++            tsc.sandbox_calls = 0;
++            cmpfun = sandbox_TA_cmp;
++#endif
+             rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+             if (tsc.exception)
+                 return JS_EXCEPTION;
 --- a/libregexp.c
 +++ b/libregexp.c
 @@ -78,6 +78,9 @@
