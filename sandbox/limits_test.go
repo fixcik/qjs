@@ -32,6 +32,124 @@ func TestInfiniteLoopStopsAtDeadline(t *testing.T) {
 	}
 }
 
+// Встроенные функции на C не зовут обработчик прерываний; срок для них
+// проверяется при выделении памяти. Без этого JSON.stringify ниже идёт
+// около двух секунд после истечения срока.
+func TestDeadlineStopsLongNativeCalls(t *testing.T) {
+	for _, src := range []string{
+		`JSON.stringify(new Array(4e6).fill({a: 1})).length`,
+		`new Array(4e6).fill("abc").join(",").length`,
+	} {
+		t.Run(src, func(t *testing.T) {
+			const timeout = 20 * time.Millisecond
+			start := time.Now()
+			_, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: timeout, MemoryBytes: 100 << 20}})
+			wantKind(t, err, sandbox.KindTimeout)
+			if el := time.Since(start); el > timeout+500*time.Millisecond {
+				t.Fatalf("native call stopped %v after start, the deadline was %v", el, timeout)
+			}
+		})
+	}
+}
+
+// Цикл тяжёлых встроенных вызовов без выделения памяти: без платы тиками
+// за вызов функции на C обработчик прерываний срабатывает через минуты.
+func TestDeadlineStopsLoopOfNativeCalls(t *testing.T) {
+	const timeout = 20 * time.Millisecond
+	start := time.Now()
+	_, err := run(t, sandbox.Request{
+		Source: `const a = new Float64Array(4e6); for (;;) { a.reverse(); a.sort() }`,
+		Limits: sandbox.Limits{Timeout: timeout, MemoryBytes: 64 << 20},
+	})
+	wantKind(t, err, sandbox.KindTimeout)
+	if el := time.Since(start); el > 5*time.Second {
+		t.Fatalf("stopped %v after start, the deadline was %v", el, timeout)
+	}
+}
+
+func TestCancelledContextIsTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := testEngine.Run(ctx, sandbox.Request{Source: `1`})
+	wantKind(t, err, sandbox.KindTimeout)
+	if !errors.Is(err, context.Canceled) || res.Error == nil {
+		t.Fatalf("want context.Canceled in both results, got %v / %v", err, res.Error)
+	}
+}
+
+// Limits.Timeout ограничивает время исполнения JS: ожидание хоста не
+// считается, даже если по стене запуск идёт дольше срока.
+func TestTimeoutExcludesHostCallTime(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	slow := sandbox.HostFunc(func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		// Медленный тул: ответ приходит позже срока скрипта.
+		select {
+		case <-time.After(timeout):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return json.RawMessage(`1`), nil
+	})
+	res, err := run(t, sandbox.Request{
+		Source: `let n = 0; for (let i = 0; i < 3; i++) n += tools.slow(); n`,
+		Tools:  []string{"slow"},
+		Host:   slow,
+		Limits: sandbox.Limits{Timeout: timeout},
+	})
+	if err != nil {
+		t.Fatalf("slow host must not count towards the JS time limit: %v", err)
+	}
+	if string(res.Value) != "3" {
+		t.Fatalf("unexpected result %s", res.Value)
+	}
+	if res.Usage.Duration <= timeout || res.Usage.BridgeDuration < 3*timeout {
+		t.Fatalf("want wall time over the limit, got duration %v, bridge %v", res.Usage.Duration, res.Usage.BridgeDuration)
+	}
+
+	// Бесконечный цикл после медленного тула всё равно останавливается.
+	_, err = run(t, sandbox.Request{
+		Source: `tools.slow(); while (true) {}`,
+		Tools:  []string{"slow"},
+		Host:   slow,
+		Limits: sandbox.Limits{Timeout: timeout},
+	})
+	wantKind(t, err, sandbox.KindTimeout)
+}
+
+// Отмена контекста во время Host.Call завершает запуск сразу, даже если
+// скрипт перехватывает исключение тула: следующий же опрос прерываний
+// (после вызова функции на C он происходит на ближайшем вызове) видит отмену.
+func TestCancelDuringHostCallReturnsPromptly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	blocking := sandbox.HostFunc(func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := testEngine.Run(ctx, sandbox.Request{
+			Source: `try { tools.wait() } catch (e) {} for (;;) {}`,
+			Tools:  []string{"wait"},
+			Host:   blocking,
+			Limits: sandbox.Limits{Timeout: time.Hour},
+		})
+		done <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-done:
+		wantKind(t, err, sandbox.KindTimeout)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled cause, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return within 10s after cancel")
+	}
+}
+
 func TestInfiniteLoopStopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	started := make(chan struct{})

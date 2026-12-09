@@ -36,7 +36,9 @@ type Request struct {
 
 // Host — мост к хосту. Call вызывается синхронно из скрипта; args и
 // возвращаемое значение — JSON. Ошибка превращается в исключение JS
-// с текстом err.Error(), скрипт может его перехватить.
+// с текстом err.Error(), скрипт может его перехватить. ctx — контекст
+// вызывающего Run: Call должен вернуться при его отмене. Время внутри Call
+// не входит в Limits.Timeout, свой срок у тула задаёт хост.
 type Host interface {
 	Call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
 }
@@ -66,7 +68,11 @@ type Result struct {
 
 // Usage — расход ресурсов запуска.
 type Usage struct {
+	// Duration — время запуска по стене, вместе с вызовами моста.
 	Duration time.Duration
+	// BridgeDuration — время внутри Host.Call. Limits.Timeout ограничивает
+	// Duration - BridgeDuration, то есть время исполнения JS.
+	BridgeDuration time.Duration
 	// PeakMemoryBytes — пик памяти рантайма QuickJS (без теневого стека и
 	// служебной памяти модуля wasm).
 	PeakMemoryBytes uint64

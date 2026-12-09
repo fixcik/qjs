@@ -1,0 +1,23 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2582,7 +2582,7 @@
+ 
+ static void update_stack_limit(JSRuntime *rt)
+ {
+-#if defined(__wasi__)
++#if defined(__wasi__) && !defined(SANDBOX_WASI_STACK_LIMIT)
+     rt->stack_limit = 0; /* no limit */
+ #else
+     if (rt->stack_size == 0) {
+@@ -16240,6 +16240,11 @@
+         not_a_function:
+             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
+         }
++#ifdef SANDBOX_NATIVE_CALL_TICKS
++        /* Функции на C не опрашивают прерывания; списываем за их вызов
++           тики, чтобы цикл тяжёлых встроенных вызовов дошёл до обработчика. */
++        caller_ctx->interrupt_counter -= SANDBOX_NATIVE_CALL_TICKS;
++#endif
+         return call_func(caller_ctx, func_obj, this_obj, argc,
+                          argv, flags);
+     }

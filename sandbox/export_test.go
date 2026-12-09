@@ -24,3 +24,13 @@ func NewEngineCloseOnContextDone(ctx context.Context) (*Engine, error) {
 
 // WasmBytes — встроенный qjs.wasm.
 var WasmBytes = qjsWasm
+
+// NewInstanceAndClose создаёт и закрывает экземпляр модуля (для бенчмарка).
+func NewInstanceAndClose(ctx context.Context, e *Engine) error {
+	inst, err := newInstance(ctx, e.rt, e.module)
+	if err != nil {
+		return err
+	}
+	inst.close()
+	return nil
+}

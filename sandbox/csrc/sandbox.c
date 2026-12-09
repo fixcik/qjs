@@ -65,10 +65,40 @@ typedef struct {
     size_t limit;
     int oom;
     int aborted;
+    int timed_out;
+    uint32_t allocs_since_poll;
+    size_t bytes_since_poll;
     uint64_t rng;
 } RunState;
 
 static RunState st;
+
+/*
+ * Обработчик прерываний QuickJS зовётся только из интерпретатора и движка
+ * регулярных выражений. Встроенные функции на C (JSON.stringify, join,
+ * replace над большими строками) работают без него и могут идти секундами.
+ * Почти все они выделяют память, поэтому срок проверяется ещё и здесь:
+ * раз в ALLOC_POLL_COUNT выделений или ALLOC_POLL_BYTES байт. После
+ * истечения срока выделение отказывает, QuickJS разворачивает стек как при
+ * нехватке памяти, а итог запуска — прерывание, а не память.
+ */
+#define ALLOC_POLL_COUNT 256
+#define ALLOC_POLL_BYTES (1u << 20)
+
+static int deadline_passed(size_t size)
+{
+    if (st.timed_out)
+        return 1;
+    st.allocs_since_poll++;
+    st.bytes_since_poll += size;
+    if (st.allocs_since_poll < ALLOC_POLL_COUNT && st.bytes_since_poll < ALLOC_POLL_BYTES)
+        return 0;
+    st.allocs_since_poll = 0;
+    st.bytes_since_poll = 0;
+    if (host_interrupt())
+        st.timed_out = 1;
+    return st.timed_out;
+}
 
 static void account(size_t add, size_t sub)
 {
@@ -86,6 +116,8 @@ static int over_limit(size_t add, size_t sub)
 
 static void *sb_js_malloc(void *opaque, size_t size)
 {
+    if (deadline_passed(size))
+        return NULL;
     if (over_limit(size, 0)) {
         st.oom = 1;
         return NULL;
@@ -105,6 +137,8 @@ static void *sb_js_calloc(void *opaque, size_t count, size_t size)
         st.oom = 1;
         return NULL;
     }
+    if (deadline_passed(count * size))
+        return NULL;
     if (over_limit(count * size, 0)) {
         st.oom = 1;
         return NULL;
@@ -129,6 +163,8 @@ static void sb_js_free(void *opaque, void *ptr)
 static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
 {
     size_t old = ptr ? malloc_usable_size(ptr) : 0;
+    if (size > old && deadline_passed(size - old))
+        return NULL;
     if (size > old && over_limit(size, old)) {
         st.oom = 1;
         return NULL;
@@ -155,7 +191,7 @@ static const JSMallocFunctions sb_malloc_funcs = {
  * прерывание в QuickJS не перехватывается try/catch. */
 static int interrupt_handler(JSRuntime *rt, void *opaque)
 {
-    if (st.oom || st.aborted)
+    if (st.oom || st.aborted || st.timed_out)
         return 1;
     return host_interrupt();
 }
@@ -402,7 +438,9 @@ static int report_exception(JSContext *ctx, int syntax)
 {
     JSValue exc = JS_GetException(ctx);
     int status;
-    if (st.oom)
+    if (st.timed_out)
+        status = ST_INTERRUPTED;
+    else if (st.oom)
         status = ST_MEMORY;
     else if (st.aborted)
         status = ST_ABORTED;
@@ -415,7 +453,7 @@ static int report_exception(JSContext *ctx, int syntax)
     else
         status = ST_SCRIPT;
 
-    if (!st.oom) {
+    if (status != ST_MEMORY && status != ST_INTERRUPTED) {
         output_value_string(ctx, OUT_ERROR, exc);
         if (JS_IsError(ctx, exc)) {
             JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
@@ -444,9 +482,15 @@ static int finish_value(JSContext *ctx, JSValue v)
 {
     /* Скрипт мог перехватить отказ по памяти или по мосту и успеть
      * вернуть значение до следующей проверки прерывания. */
-    if (st.oom || st.aborted) {
+    if (st.timed_out || st.oom || st.aborted) {
         JS_FreeValue(ctx, v);
-        return st.oom ? ST_MEMORY : ST_ABORTED;
+        return st.timed_out ? ST_INTERRUPTED : st.oom ? ST_MEMORY : ST_ABORTED;
+    }
+    /* Срок мог истечь во время последней встроенной функции: не тратим
+     * время на сериализацию результата. */
+    if (host_interrupt()) {
+        JS_FreeValue(ctx, v);
+        return ST_INTERRUPTED;
     }
     if (JS_IsPromise(v)) {
         JSPromiseStateEnum ps = JS_PromiseState(ctx, v);
@@ -534,7 +578,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
 
     JSRuntime *rt = JS_NewRuntime2(&sb_malloc_funcs, NULL);
     if (!rt)
-        return ST_MEMORY;
+        return st.timed_out ? ST_INTERRUPTED : ST_MEMORY;
     JS_UpdateStackTop(rt);
     JS_SetMaxStackSize(rt, stack_size);
     JS_SetInterruptHandler(rt, interrupt_handler, NULL);
@@ -542,7 +586,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
     int status;
     JSContext *ctx = new_context(rt);
     if (!ctx) {
-        status = st.oom ? ST_MEMORY : ST_INTERNAL;
+        status = st.timed_out ? ST_INTERRUPTED : st.oom ? ST_MEMORY : ST_INTERNAL;
     } else if (install_globals(ctx, input, input_len, tools, tools_len) < 0) {
         status = report_exception(ctx, 0);
         if (status == ST_SCRIPT)

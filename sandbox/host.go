@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -33,10 +34,10 @@ type stateKey struct{}
 // runState — состояние одного запуска; host-функции находят его в контексте
 // вызова wazero.
 type runState struct {
-	ctx    context.Context // с дедлайном Limits.Timeout
-	parent context.Context // контекст вызывающего
+	ctx    context.Context // контекст вызывающего: его отмена прерывает и JS, и Host.Call
 	req    *Request
 	limits Limits
+	start  time.Time
 
 	pending []byte // ответ моста, который заберёт host_take
 
@@ -70,15 +71,26 @@ func instantiateHostModules(ctx context.Context, rt wazero.Runtime) error {
 	return instantiateWASI(ctx, rt)
 }
 
-// hostInterrupt вызывается обработчиком прерываний QuickJS примерно раз
-// в 10 000 шагов интерпретатора.
+// hostInterrupt вызывается обработчиком прерываний QuickJS: примерно раз
+// в 10 000 шагов интерпретатора, после каждого вызова встроенной функции на C
+// и раз в 256 выделений памяти.
 func hostInterrupt(ctx context.Context, _ api.Module, stack []uint64) {
 	st := stateFrom(ctx)
-	if st != nil && st.ctx.Err() != nil {
+	if st != nil && st.expired() {
 		stack[0] = 1
 		return
 	}
 	stack[0] = 0
+}
+
+// expired: отменён контекст вызывающего или исчерпан Limits.Timeout.
+// Срок — время исполнения JS: время внутри Host.Call не считается, у тулов
+// свои сроки, а общий аварийный предел хост задаёт отменой контекста.
+func (st *runState) expired() bool {
+	if st.ctx.Err() != nil {
+		return true
+	}
+	return time.Since(st.start)-st.usage.BridgeDuration > st.limits.Timeout
 }
 
 func read(mod api.Module, ptr, n uint32) []byte {
@@ -116,7 +128,9 @@ func (st *runState) call(name string, args []byte) (int32, []byte) {
 		return bridgeHostError, []byte("no host is configured for tools")
 	}
 	// Аргументы копируются: память модуля может измениться после возврата.
+	callStart := time.Now()
 	res, err := st.req.Host.Call(st.ctx, name, json.RawMessage(append([]byte(nil), args...)))
+	st.usage.BridgeDuration += time.Since(callStart)
 	if err != nil {
 		return bridgeHostError, []byte(err.Error())
 	}
@@ -219,10 +233,10 @@ func (st *runState) result(status int32) (Result, error) {
 }
 
 func (st *runState) timeoutError() *Error {
-	if err := st.parent.Err(); err != nil {
+	if err := st.ctx.Err(); err != nil {
 		return &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
 	}
-	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("time limit of %v exceeded", st.limits.Timeout), cause: context.DeadlineExceeded}
+	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("JS execution time limit of %v exceeded", st.limits.Timeout), cause: context.DeadlineExceeded}
 }
 
 // putUint64 пишет v в память модуля (little-endian).

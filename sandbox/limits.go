@@ -7,7 +7,8 @@ import (
 
 // Limits — пределы одного запуска. Нулевое поле — значение по умолчанию.
 type Limits struct {
-	// Timeout — время запуска вместе с вызовами моста.
+	// Timeout — время исполнения JS без времени внутри Host.Call. Общий
+	// предел по стене хост задаёт отменой контекста Run.
 	Timeout time.Duration
 	// MemoryBytes — память рантайма QuickJS.
 	MemoryBytes uint64

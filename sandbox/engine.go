@@ -138,19 +138,18 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Result{Error: &Error{Kind: KindTimeout, Message: err.Error(), cause: err}}, &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
+	}
 	inst, err := e.acquire(ctx)
 	if err != nil {
 		return Result{}, err
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, limits.Timeout)
-	defer cancel()
-	st := &runState{ctx: runCtx, parent: ctx, req: &req, limits: limits}
+	st := &runState{ctx: ctx, req: &req, limits: limits, start: time.Now()}
 	inst.state = st
-
-	start := time.Now()
-	status, err := inst.run(context.WithValue(runCtx, stateKey{}, st), req.Source, input, tools, limits, req.Seed)
-	st.usage.Duration = time.Since(start)
+	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), req.Source, input, tools, limits, req.Seed)
+	st.usage.Duration = time.Since(st.start)
 	inst.state = nil
 	if err != nil {
 		// Ловушка wasm или сбой обвязки: состояние экземпляра неизвестно.

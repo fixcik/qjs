@@ -16,6 +16,10 @@ QUICKJS_COMMIT=d01ca4491fb24ccfeccb4c7394e28a3b21fd5986
 # Теневой стек C внутри wasm. Предел стека QuickJS (Limits.StackBytes)
 # должен быть заметно меньше: см. MaxStackBytes в limits.go.
 WASM_STACK_SIZE=2097152
+# Сколько тиков счётчика прерываний QuickJS (из 10 000 между опросами)
+# списывать за вызов встроенной функции на C. 10000 — опрос после каждого
+# такого вызова. Замер цены — docs/sandbox-results.md.
+NATIVE_CALL_TICKS=${NATIVE_CALL_TICKS:-10000}
 
 # Контрольные суммы релизных архивов (поле digest на странице релиза GitHub).
 wasi_sdk_sha256() {
@@ -128,12 +132,12 @@ build() {
   cp "$q"/{cutils.c,cutils.h,dtoa.c,dtoa.h,libregexp.c,libregexp.h,libregexp-opcode.h} "$BUILD/src/"
   cp "$q"/{libunicode.c,libunicode.h,libunicode-table.h,list.h,builtin-array-fromasync.h} "$BUILD/src/"
   cp "$SANDBOX/csrc/sandbox.c" "$BUILD/src/"
-  (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-wasi-stack-limit.patch")
+  (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-sandbox.patch")
 
   local cc="$WASI_SDK/bin/clang"
   local cflags=(
     --target=wasm32-wasip1 --sysroot="$WASI_SDK/share/wasi-sysroot"
-    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT
+    -O2 -DNDEBUG -D_GNU_SOURCE -DSANDBOX_WASI_STACK_LIMIT -DSANDBOX_NATIVE_CALL_TICKS=$NATIVE_CALL_TICKS
     -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS
     -fno-ident -ffile-prefix-map="$BUILD/src"=. -Wno-everything
   )

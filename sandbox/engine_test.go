@@ -82,8 +82,8 @@ func TestNoLeaksAcrossRuns(t *testing.T) {
 		`const a = []; for (let i = 0; i < 10000; i++) a.push({i, s: "v" + i}); tools.echo(a.length)`,
 		`throw new Error("x")`,
 		`let a = []; for (;;) a.push(new Array(1e4).fill(1))`, // отказ по памяти
-		`function f() { return f() } f()`,                    // переполнение стека
-		`while (true) {}`,                                    // прерывание
+		`function f() { return f() } f()`,                     // переполнение стека
+		`while (true) {}`,                                     // прерывание
 		`Promise.reject(1)`,
 	}
 	runAll := func() {
