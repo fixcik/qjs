@@ -1,0 +1,82 @@
+package sandbox
+
+import (
+	"fmt"
+	"time"
+)
+
+// Limits — пределы одного запуска. Нулевое поле — значение по умолчанию.
+type Limits struct {
+	// Timeout — время запуска вместе с вызовами моста.
+	Timeout time.Duration
+	// MemoryBytes — память рантайма QuickJS.
+	MemoryBytes uint64
+	// StackBytes — стек QuickJS; не больше MaxStackBytes.
+	StackBytes uint32
+	// MaxBridgeCalls — число вызовов tools.* за запуск.
+	MaxBridgeCalls int
+	// MaxBridgeArgBytes — размер JSON аргументов одного вызова.
+	MaxBridgeArgBytes int
+	// MaxBridgeResultBytes — размер JSON ответа одного вызова.
+	MaxBridgeResultBytes int
+	// MaxResultBytes — размер JSON результата скрипта.
+	MaxResultBytes int
+	// MaxLogBytes — суммарный размер строк console.log; лишнее отбрасывается.
+	MaxLogBytes int
+}
+
+// MaxStackBytes — верхняя граница Limits.StackBytes. Теневой стек C в
+// qjs.wasm — 2 МиБ (WASM_STACK_SIZE в scripts/build-wasm.sh); запас нужен
+// под кадры C, которые QuickJS не учитывает, и под сам обработчик ошибки.
+const MaxStackBytes = 1536 << 10
+
+// DefaultLimits — значения по умолчанию.
+var DefaultLimits = Limits{
+	Timeout:              time.Second,
+	MemoryBytes:          32 << 20,
+	StackBytes:           1 << 20,
+	MaxBridgeCalls:       50,
+	MaxBridgeArgBytes:    64 << 10,
+	MaxBridgeResultBytes: 1 << 20,
+	MaxResultBytes:       1 << 20,
+	MaxLogBytes:          64 << 10,
+}
+
+func (l Limits) withDefaults() Limits {
+	d := DefaultLimits
+	if l.Timeout > 0 {
+		d.Timeout = l.Timeout
+	}
+	if l.MemoryBytes > 0 {
+		d.MemoryBytes = l.MemoryBytes
+	}
+	if l.StackBytes > 0 {
+		d.StackBytes = l.StackBytes
+	}
+	if l.MaxBridgeCalls > 0 {
+		d.MaxBridgeCalls = l.MaxBridgeCalls
+	}
+	if l.MaxBridgeArgBytes > 0 {
+		d.MaxBridgeArgBytes = l.MaxBridgeArgBytes
+	}
+	if l.MaxBridgeResultBytes > 0 {
+		d.MaxBridgeResultBytes = l.MaxBridgeResultBytes
+	}
+	if l.MaxResultBytes > 0 {
+		d.MaxResultBytes = l.MaxResultBytes
+	}
+	if l.MaxLogBytes > 0 {
+		d.MaxLogBytes = l.MaxLogBytes
+	}
+	return d
+}
+
+func (l Limits) validate(maxMemory uint64) error {
+	if l.StackBytes > MaxStackBytes {
+		return fmt.Errorf("sandbox: StackBytes %d exceeds %d", l.StackBytes, MaxStackBytes)
+	}
+	if l.MemoryBytes > maxMemory {
+		return fmt.Errorf("sandbox: MemoryBytes %d exceeds engine limit %d", l.MemoryBytes, maxMemory)
+	}
+	return nil
+}

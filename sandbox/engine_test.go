@@ -1,0 +1,113 @@
+package sandbox_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fixcik/qjs/sandbox"
+)
+
+func TestParallelRunsDoNotInterfere(t *testing.T) {
+	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close(context.Background())
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*10+1)
+
+	// Один зависший скрипт не мешает остальным.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := e.Run(context.Background(), sandbox.Request{Source: `while (true) {}`, Limits: sandbox.Limits{Timeout: 200 * time.Millisecond}})
+		if se, ok := err.(*sandbox.Error); !ok || se.Kind != sandbox.KindTimeout {
+			errs <- fmt.Errorf("looping script: want timeout, got %v", err)
+		}
+	}()
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			host := sandbox.HostFunc(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+				return args, nil
+			})
+			for i := 0; i < 10; i++ {
+				res, err := e.Run(context.Background(), sandbox.Request{
+					Source: `globalThis.mine = (globalThis.mine || 0) + 1;
+						let s = 0; for (let k = 0; k < 20000; k++) s += k % 7;
+						[input.w, input.i, tools.echo(input.w * 100 + input.i), mine, s]`,
+					Input: json.RawMessage(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)),
+					Tools: []string{"echo"},
+					Host:  host,
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				want := fmt.Sprintf(`[%d,%d,%d,1,59997]`, w, i, w*100+i)
+				if string(res.Value) != want {
+					errs <- fmt.Errorf("worker %d run %d: got %s, want %s", w, i, res.Value, want)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// Много запусков подряд на одном экземпляре: рантайм освобождается целиком,
+// экземпляр не пересоздаётся, линейная память не растёт после прогрева.
+func TestNoLeaksAcrossRuns(t *testing.T) {
+	e, err := sandbox.NewEngine(context.Background(), sandbox.Options{PoolSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close(context.Background())
+
+	host := sandbox.HostFunc(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+		return args, nil
+	})
+	scripts := []string{
+		`const a = []; for (let i = 0; i < 10000; i++) a.push({i, s: "v" + i}); tools.echo(a.length)`,
+		`throw new Error("x")`,
+		`let a = []; for (;;) a.push(new Array(1e4).fill(1))`, // отказ по памяти
+		`function f() { return f() } f()`,                    // переполнение стека
+		`while (true) {}`,                                    // прерывание
+		`Promise.reject(1)`,
+	}
+	runAll := func() {
+		for _, src := range scripts {
+			_, _ = e.Run(context.Background(), sandbox.Request{
+				Source: src, Tools: []string{"echo"}, Host: host,
+				Limits: sandbox.Limits{MemoryBytes: 4 << 20, Timeout: 20 * time.Millisecond},
+			})
+			if leaked := sandbox.LastLeakedBytes(e); leaked != 0 {
+				t.Fatalf("%q left %d bytes of the runtime allocated", src, leaked)
+			}
+		}
+	}
+	for i := 0; i < 5; i++ {
+		runAll()
+	}
+	pagesAfterWarmup := sandbox.MemoryPages(e)
+	for i := 0; i < 50; i++ {
+		runAll()
+	}
+	if got := sandbox.MemoryPages(e); got != pagesAfterWarmup {
+		t.Fatalf("linear memory grew from %d to %d pages", pagesAfterWarmup, got)
+	}
+	if n := sandbox.InstancesCreated(e); n != 1 {
+		t.Fatalf("want a single reused instance, %d were created", n)
+	}
+}
