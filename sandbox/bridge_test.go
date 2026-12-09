@@ -255,6 +255,16 @@ func TestBridgeLimitIsNotCaught(t *testing.T) {
 	if len(res.Logs) != 0 {
 		t.Fatalf("catch block ran after the bridge limit: %q", res.Logs)
 	}
+
+	// Тело catch без вызовов функций на C, которое иначе упёрлось бы в предел
+	// памяти и сменило итог на memory.
+	_, err = run(t, sandbox.Request{
+		Source: `tools.t(1); try { tools.t(2) } catch (e) { let a = [1]; for (;;) a = [...a, ...a] } 0`,
+		Tools:  []string{"t"},
+		Host:   echo,
+		Limits: sandbox.Limits{MaxBridgeCalls: 1, Memory: 1 << 20},
+	})
+	wantKind(t, err, sandbox.KindBridgeLimit)
 }
 
 // Причина обрыва сохраняется, даже если одновременно сработал предел

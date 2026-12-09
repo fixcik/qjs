@@ -18,7 +18,12 @@ res, err := engine.Run(ctx, sandbox.Request{
 	Input:  json.RawMessage(`{"q":"x"}`),
 	Tools:  []string{"search"},
 	Host: sandbox.HostFunc(func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
-		return callTool(ctx, name, args) // sandbox.Abort(err) — обрыв, который скрипт не перехватит
+		res, err := callTool(ctx, name, args)
+		if errors.Is(err, errNotFound) {
+			// Перехватываемое исключение JS: e.message и e.code.
+			return nil, &sandbox.ToolError{Code: "not_found", Message: "nothing found"}
+		}
+		return res, err // любая другая ошибка — обрыв: скрипт его не перехватит
 	}),
 	Now:    time.Now(), // Date.now() скрипта
 	Seed:   42,         // зерно Math.random
@@ -35,15 +40,40 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
 
 `sandbox.Run(ctx, req)` — то же на движке по умолчанию.
 
+### Исходы `Host.Call`
+
+| Хост вернул | Скрипт видит | `Run` |
+|---|---|---|
+| JSON | разобранное значение | — |
+| `*sandbox.ToolError` | перехватываемое `Error` с `message` и `code` (тексты до 16 КиБ) | — |
+| любую другую ошибку, в том числе `ctx.Err()` и `sandbox.Abort(err)` | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, исходная ошибка через `errors.Is` |
+
+Отмена `ctx` вызывающего во время запуска даёт `KindTimeout` с причиной `context.Cause(ctx)`, даже если
+отмену увидел тул. Исчерпанный `Limits.Timeout` — `KindTimeout` с причиной `sandbox.ErrScriptTimeout`:
+`errors.Is` отличает его от дедлайна контекста.
+
+### Настройки
+
+- `Request.AsFunction` — исполнить `Source` как тело асинхронной функции: `return` и `await` на верхнем
+  уровне, результат — значение `return`. Номера строк в стеке не сдвигаются.
+- `Limits.MaxLogBytes = sandbox.NoLog` — не копить `console.log` (`LogsTruncated` становится `true` при
+  первой строке). Каждая строка лога стоит длину + 1 байт предела.
+- `Options.PoolSize: -1` — свежий экземпляр на каждый запуск: память кучи не переходит между запусками.
+- `Request.Now` — от 1970 до 2262 года, иначе `Run` возвращает ошибку запроса.
+
 ## Сборка qjs.wasm
 
 ```sh
 make -C sandbox wasm   # scripts/build-wasm.sh
 make -C sandbox test
 make -C sandbox bench
+make -C sandbox check-build
 ```
 
 Скрипт берёт QuickJS-ng из подмодуля `qjswasm/quickjs` (закреплённый коммит), применяет
 `csrc/quickjs-sandbox.patch`, собирает с `csrc/sandbox.c` закреплёнными wasi-sdk 34.0 и binaryen 133.
-Инструменты кладутся в `.toolchain/` в корне репозитория (скачиваются с проверкой sha256, без прав
-администратора). Собранный `qjs.wasm` лежит в репозитории и встраивается в пакет (`go:embed`).
+Архивы инструментов кэшируются в `.toolchain/cache` в корне репозитория (скачиваются без прав
+администратора); на каждой сборке их sha256 сверяется заново, и инструменты распаковываются в чистую
+`sandbox/build/toolchain`. `make -C sandbox check-build` проверяет, что подложенный `clang` не
+исполняется, а подменённый архив отвергается. Собранный `qjs.wasm` лежит в репозитории и встраивается в
+пакет (`go:embed`).
