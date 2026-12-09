@@ -24,7 +24,9 @@ type Limits struct {
 	MaxBridgeResultBytes int
 	// MaxResultBytes — размер JSON результата скрипта.
 	MaxResultBytes int
-	// MaxLogBytes — суммарный размер строк console.log; лишнее отбрасывается.
+	// MaxLogBytes — суммарный размер строк console.log (каждая строка стоит
+	// длину + 1 байт); лишнее отбрасывается. 0 — умолчание, отрицательное
+	// значение (NoLog) — лог не копится вовсе.
 	MaxLogBytes int
 }
 
@@ -32,6 +34,9 @@ type Limits struct {
 // qjs.wasm — 2 МиБ (WASM_STACK_SIZE в scripts/build-wasm.sh); запас нужен
 // под кадры C, которые QuickJS не учитывает, и под сам обработчик ошибки.
 const MaxStackBytes = 1536 << 10
+
+// NoLog — значение Limits.MaxLogBytes, при котором console.log ничего не копит.
+const NoLog = -1
 
 // DefaultLimits — значения по умолчанию.
 var DefaultLimits = Limits{
@@ -68,7 +73,7 @@ func (l Limits) withDefaults() Limits {
 	if l.MaxResultBytes > 0 {
 		d.MaxResultBytes = l.MaxResultBytes
 	}
-	if l.MaxLogBytes > 0 {
+	if l.MaxLogBytes != 0 {
 		d.MaxLogBytes = l.MaxLogBytes
 	}
 	return d

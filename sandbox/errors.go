@@ -1,5 +1,7 @@
 package sandbox
 
+import "errors"
+
 // ErrorKind различает причины, по которым скрипт не дал результата.
 type ErrorKind string
 
@@ -20,15 +22,34 @@ const (
 	KindBridgeLimit ErrorKind = "bridge_limit"
 	// KindOutputLimit — результат больше Limits.MaxResultBytes.
 	KindOutputLimit ErrorKind = "output_limit"
-	// KindHostAbort — Host.Call вернул ошибку, обёрнутую Abort: скрипт не
-	// может её перехватить, запуск прерван.
+	// KindHostAbort — Host.Call вернул ошибку, отличную от *ToolError: скрипт
+	// не может её перехватить, запуск прерван, причина — в Unwrap.
 	KindHostAbort ErrorKind = "host_abort"
 )
 
-// Abort оборачивает ошибку Host.Call, после которой скрипт продолжать не
-// должен (обрыв). Обычная ошибка — исключение JS, которое скрипт может
-// перехватить; ошибка из Abort прерывает исполнение, и Run возвращает
-// *Error с KindHostAbort, причина доступна через errors.Is/As.
+// ErrScriptTimeout — причина KindTimeout, когда исчерпан Limits.Timeout
+// (время исполнения JS). Отмена или дедлайн контекста Run дают причину
+// context.Cause(ctx), и errors.Is отличает одно от другого.
+var ErrScriptTimeout = errors.New("sandbox: JS execution time limit exceeded")
+
+// ToolError — ошибка тула, которую скрипт видит как перехватываемое
+// исключение: Error с полями message и code. Любая другая ошибка Host.Call
+// (в том числе ctx.Err()) — обрыв: скрипт её перехватить не может.
+type ToolError struct {
+	Code    string
+	Message string
+}
+
+func (e *ToolError) Error() string {
+	if e.Code == "" {
+		return e.Message
+	}
+	return e.Code + ": " + e.Message
+}
+
+// Abort явно помечает ошибку Host.Call как обрыв. Обрывом и так считается
+// любая ошибка, кроме *ToolError; Abort оставлен для ясности в коде хоста и
+// на случай, если хост оборачивает *ToolError, но хочет оборвать запуск.
 func Abort(err error) error {
 	return &abortError{err: err}
 }
@@ -51,6 +72,6 @@ func (e *Error) Error() string {
 	return "sandbox: " + string(e.Kind) + ": " + e.Message
 }
 
-// Unwrap отдаёт причину: для KindTimeout по отмене контекста —
-// context.Canceled или context.DeadlineExceeded.
+// Unwrap отдаёт причину: для KindTimeout — ErrScriptTimeout или
+// context.Cause контекста Run, для KindHostAbort — ошибку хоста.
 func (e *Error) Unwrap() error { return e.cause }

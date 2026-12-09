@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -131,32 +132,51 @@ func (st *runState) call(name string, args []byte) (int32, []byte) {
 	}
 	st.usage.BridgeCalls++
 	if st.req.Host == nil {
-		return bridgeHostError, []byte("no host is configured for tools")
+		return st.toolError(&ToolError{Code: "no_host", Message: "no host is configured for tools"})
 	}
 	// Аргументы копируются: память модуля может измениться после возврата.
 	callStart := time.Now()
 	res, err := st.req.Host.Call(st.ctx, name, json.RawMessage(append([]byte(nil), args...)))
 	st.usage.BridgeDuration += time.Since(callStart)
 	if err != nil {
-		var ab *abortError
-		if errors.As(err, &ab) {
-			st.abort = &Error{Kind: KindHostAbort, Message: ab.err.Error(), cause: ab.err}
-			return bridgeAbort, []byte(st.abort.Message)
-		}
-		return bridgeHostError, []byte(err.Error())
+		return st.hostError(err)
 	}
 	if len(res) > l.MaxBridgeResultBytes {
 		return st.abortWith(fmt.Sprintf("tools.%s: result is %d bytes, limit %d", name, len(res), l.MaxBridgeResultBytes))
 	}
 	if !json.Valid(res) {
-		return bridgeHostError, []byte(fmt.Sprintf("tools.%s returned invalid JSON", name))
+		return st.toolError(&ToolError{Code: "invalid_result", Message: fmt.Sprintf("tools.%s returned invalid JSON", name)})
 	}
 	return bridgeOK, res
 }
 
+// hostError: *ToolError (без Abort) — перехватываемое исключение JS,
+// всё остальное — обрыв.
+func (st *runState) hostError(err error) (int32, []byte) {
+	var ab *abortError
+	var te *ToolError
+	if !errors.As(err, &ab) && errors.As(err, &te) {
+		return st.toolError(te)
+	}
+	cause := err
+	if ab != nil {
+		cause = ab.err
+	}
+	st.abort = &Error{Kind: KindHostAbort, Message: clip([]byte(cause.Error())), cause: cause}
+	return bridgeAbort, nil
+}
+
+func (st *runState) toolError(te *ToolError) (int32, []byte) {
+	payload, _ := json.Marshal(struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}{clip([]byte(te.Message)), clip([]byte(te.Code))})
+	return bridgeHostError, payload
+}
+
 func (st *runState) abortWith(msg string) (int32, []byte) {
 	st.abort = &Error{Kind: KindBridgeLimit, Message: msg}
-	return bridgeAbort, []byte(msg)
+	return bridgeAbort, nil
 }
 
 func hostTake(ctx context.Context, mod api.Module, stack []uint64) {
@@ -186,68 +206,105 @@ func hostOutput(ctx context.Context, mod api.Module, stack []uint64) {
 	}
 }
 
+// clip обрезает текст до maxErrorText байт, не разрывая UTF-8.
 func clip(b []byte) string {
-	if len(b) > maxErrorText {
-		b = b[:maxErrorText]
-	}
-	return string(b)
+	return string(truncateUTF8(b, maxErrorText))
 }
 
+// truncateUTF8 обрезает b до n байт по границе символа UTF-8.
+func truncateUTF8(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
+	}
+	if n <= 0 {
+		return nil
+	}
+	b = b[:n]
+	// Отступаем к началу последнего символа и отбрасываем его, если он неполон.
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				b = b[:i]
+			}
+			break
+		}
+	}
+	return b
+}
+
+// log копит строки console.log в пределах MaxLogBytes. Каждая строка стоит
+// len+1 байт, чтобы пустые строки тоже расходовали предел. Отрицательный
+// MaxLogBytes — лог не копится.
 func (st *runState) log(line []byte) {
 	room := st.limits.MaxLogBytes - st.logBytes
 	if room <= 0 {
 		st.logsTruncated = true
 		return
 	}
-	if len(line) > room {
-		line = line[:room]
+	if len(line)+1 > room {
+		line = truncateUTF8(line, room-1)
 		st.logsTruncated = true
 	}
 	st.logs = append(st.logs, string(line))
-	st.logBytes += len(line)
+	st.logBytes += len(line) + 1
 }
 
-// result собирает Result по коду sb_run.
+// result собирает Result по коду sb_run. Порядок причин: отмена контекста
+// вызывающего, обрыв от хоста, затем код sb_run.
 func (st *runState) result(status int32) (Result, error) {
 	res := Result{Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage}
 	var e *Error
+	switch {
+	case status != stOK && st.ctx.Err() != nil:
+		e = st.timeoutError()
+	case st.abort != nil && st.abort.Kind == KindHostAbort:
+		e = st.abort
+	default:
+		var err error
+		if e, err = st.statusError(status); err != nil {
+			return res, err
+		}
+	}
+	if e == nil {
+		res.Value = st.value
+		return res, nil
+	}
+	res.Error = e
+	return res, e
+}
+
+func (st *runState) statusError(status int32) (*Error, error) {
 	switch status {
 	case stOK:
 		if st.valueTooLarge {
-			e = &Error{Kind: KindOutputLimit, Message: fmt.Sprintf("result exceeds %d bytes", st.limits.MaxResultBytes)}
-		} else {
-			res.Value = st.value
+			return &Error{Kind: KindOutputLimit, Message: fmt.Sprintf("result exceeds %d bytes", st.limits.MaxResultBytes)}, nil
 		}
+		return nil, nil
 	case stSyntax:
-		e = &Error{Kind: KindSyntax, Message: st.errText, Stack: st.stack}
+		return &Error{Kind: KindSyntax, Message: st.errText, Stack: st.stack}, nil
 	case stScript:
-		e = &Error{Kind: KindScript, Message: st.errText, Stack: st.stack}
+		return &Error{Kind: KindScript, Message: st.errText, Stack: st.stack}, nil
 	case stStack:
-		e = &Error{Kind: KindStack, Message: st.errText, Stack: st.stack}
+		return &Error{Kind: KindStack, Message: st.errText, Stack: st.stack}, nil
 	case stMemory:
-		e = &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.Memory)}
+		return &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.Memory)}, nil
 	case stInterrupted:
-		e = st.timeoutError()
+		return st.timeoutError(), nil
 	case stAborted:
-		e = st.abort
-		if e == nil {
-			e = &Error{Kind: KindBridgeLimit, Message: st.errText}
+		if st.abort != nil {
+			return st.abort, nil
 		}
-	default:
-		return res, fmt.Errorf("sandbox: internal error (status %d): %s", status, st.errText)
+		return &Error{Kind: KindBridgeLimit, Message: "aborted"}, nil
 	}
-	res.Error = e
-	if e != nil {
-		return res, e
-	}
-	return res, nil
+	return nil, fmt.Errorf("sandbox: internal error (status %d): %s", status, st.errText)
 }
 
 func (st *runState) timeoutError() *Error {
-	if err := st.ctx.Err(); err != nil {
-		return &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
+	if st.ctx.Err() != nil {
+		cause := context.Cause(st.ctx)
+		return &Error{Kind: KindTimeout, Message: cause.Error(), cause: cause}
 	}
-	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("JS execution time limit of %v exceeded", st.limits.Timeout), cause: context.DeadlineExceeded}
+	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("JS execution time limit of %v exceeded", st.limits.Timeout), cause: ErrScriptTimeout}
 }
 
 // putUint64 пишет v в память модуля (little-endian).

@@ -1,0 +1,84 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Обрыв от хоста важнее кода sb_run: если после обрыва сработал срок или
+// предел памяти, хост всё равно получает свою причину.
+func TestHostAbortWinsOverStatus(t *testing.T) {
+	cause := errors.New(strings.Repeat("y", 8<<10))
+	for _, status := range []int32{stInterrupted, stMemory, stScript, stAborted} {
+		st := &runState{ctx: context.Background(), req: &Request{}, limits: DefaultLimits, start: time.Now()}
+		st.hostError(Abort(cause))
+		_, err := st.result(status)
+		var se *Error
+		if !errors.As(err, &se) || se.Kind != KindHostAbort || !errors.Is(err, cause) {
+			t.Fatalf("status %d: want host_abort with the cause, got %v", status, err)
+		}
+	}
+}
+
+// Срок JS и дедлайн контекста различимы через errors.Is.
+func TestTimeoutCauses(t *testing.T) {
+	st := &runState{ctx: context.Background(), req: &Request{}, limits: DefaultLimits}
+	_, err := st.result(stInterrupted)
+	if !errors.Is(err, ErrScriptTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("JS time limit: want ErrScriptTimeout only, got %v", err)
+	}
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now())
+	defer cancel()
+	<-ctx.Done()
+	st.ctx = ctx
+	_, err = st.result(stInterrupted)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrScriptTimeout) {
+		t.Fatalf("context deadline: want DeadlineExceeded only, got %v", err)
+	}
+
+	errStop := errors.New("operator stop")
+	ctx, cancelCause := context.WithCancelCause(context.Background())
+	cancelCause(errStop)
+	st.ctx = ctx
+	_, err = st.result(stScript)
+	if !errors.Is(err, errStop) {
+		t.Fatalf("want context.Cause, got %v", err)
+	}
+}
+
+func TestLogLimits(t *testing.T) {
+	st := &runState{limits: Limits{MaxLogBytes: 10}}
+	for i := 0; i < 100; i++ {
+		st.log(nil)
+	}
+	if len(st.logs) != 10 || !st.logsTruncated {
+		t.Fatalf("empty lines must cost a byte: %d lines, truncated=%v", len(st.logs), st.logsTruncated)
+	}
+
+	st = &runState{limits: Limits{MaxLogBytes: 6}}
+	st.log([]byte("жжжж")) // 8 байт, места под текст — 5
+	if st.logs[0] != "жж" || !st.logsTruncated {
+		t.Fatalf("want truncation on a rune boundary, got %q", st.logs[0])
+	}
+
+	st = &runState{limits: Limits{MaxLogBytes: NoLog}}
+	st.log([]byte("x"))
+	if len(st.logs) != 0 || !st.logsTruncated {
+		t.Fatalf("NoLog must keep nothing: %q", st.logs)
+	}
+}
+
+func TestClipKeepsUTF8(t *testing.T) {
+	s := clip([]byte(strings.Repeat("я", maxErrorText)))
+	if len(s) != maxErrorText || !strings.HasSuffix(s, "я") {
+		t.Fatalf("clip broke UTF-8: len %d", len(s))
+	}
+	s = clip([]byte("a" + strings.Repeat("я", maxErrorText)))
+	if len(s) != maxErrorText-1 {
+		t.Fatalf("want the partial rune dropped, len %d", len(s))
+	}
+}

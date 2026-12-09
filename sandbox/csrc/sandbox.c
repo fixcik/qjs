@@ -42,7 +42,7 @@ enum {
 enum {
     BRIDGE_OK = 0,
     BRIDGE_HOST_ERROR = 1, /* исключение хоста: превращается в исключение JS */
-    BRIDGE_ABORT = 2,      /* лимит моста: запуск завершается без права перехвата */
+    BRIDGE_ABORT = 2,      /* обрыв (предел моста или решение хоста): без права перехвата */
 };
 
 /* Итог sb_run. Значения — часть ABI, их же знает Go-обвязка. */
@@ -68,6 +68,7 @@ typedef struct {
     int timed_out;
     int teardown; /* скрипт завершён: освобождение рантайма не ограничиваем */
     uint32_t allocs_since_poll;
+    uint32_t alloc_polls; /* сколько раз аллокатор спрашивал хост о сроке */
     size_t bytes_since_poll;
     uint64_t rng;
 } RunState;
@@ -103,6 +104,7 @@ static int deadline_refuses(size_t size)
             return 0;
         st.allocs_since_poll = 0;
         st.bytes_since_poll = 0;
+        st.alloc_polls++;
         if (host_interrupt())
             st.timed_out = 1;
     }
@@ -252,7 +254,10 @@ static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, J
             JS_FreeValue(ctx, parts);
             return s;
         }
-        JS_SetPropertyUint32(ctx, parts, (uint32_t)i, s);
+        if (JS_SetPropertyUint32(ctx, parts, (uint32_t)i, s) < 0) {
+            JS_FreeValue(ctx, parts);
+            return JS_EXCEPTION;
+        }
     }
     JSValue join = JS_GetPropertyStr(ctx, parts, "join");
     JSValue sep = JS_NewString(ctx, " ");
@@ -267,19 +272,30 @@ static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
-/* JS_ThrowPlainError форматирует текст в буфер на 256 байт и обрезает
- * длинные сообщения хоста, поэтому ошибку собираем сами. */
-static JSValue throw_error(JSContext *ctx, const char *msg, size_t len)
+/* Ошибка тула приходит JSON-объектом {"message", "code"}. JS_ThrowPlainError
+ * форматирует текст в буфер на 256 байт и обрезает длинные сообщения, поэтому
+ * Error собираем сами и переносим поля как есть. */
+static JSValue throw_tool_error(JSContext *ctx, const char *json, size_t len)
 {
+    JSValue obj = JS_ParseJSON(ctx, json, len, "<tool error>");
+    if (JS_IsException(obj))
+        return obj;
     JSValue err = JS_NewError(ctx);
-    if (JS_IsException(err))
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, obj);
         return err;
-    JSValue m = JS_NewStringLen(ctx, msg, len);
-    if (JS_IsException(m) ||
-        JS_DefinePropertyValueStr(ctx, err, "message", m, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
-        JS_FreeValue(ctx, err);
-        return JS_EXCEPTION;
     }
+    static const char *const fields[] = {"message", "code"};
+    for (int i = 0; i < 2; i++) {
+        JSValue v = JS_GetPropertyStr(ctx, obj, fields[i]);
+        if (JS_IsException(v) ||
+            JS_DefinePropertyValueStr(ctx, err, fields[i], v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+            JS_FreeValue(ctx, obj);
+            JS_FreeValue(ctx, err);
+            return JS_EXCEPTION;
+        }
+    }
+    JS_FreeValue(ctx, obj);
     return JS_Throw(ctx, err);
 }
 
@@ -312,28 +328,25 @@ static JSValue js_tool_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
     JS_FreeCString(ctx, name);
     JS_FreeCString(ctx, args);
 
+    if (code != BRIDGE_OK && code != BRIDGE_HOST_ERROR) {
+        /* Обрыв: флаг ставится до любых выделений, чтобы отказ по памяти или
+         * сроку не подменил причину. Текст причины хранит хост. */
+        st.aborted = 1;
+        JS_ThrowInternalError(ctx, "aborted by host");
+        JSValue exc = JS_GetException(ctx);
+        JS_SetUncatchableError(ctx, exc);
+        return JS_Throw(ctx, exc);
+    }
+
     char *buf = js_malloc(ctx, (size_t)out_len + 1);
     if (!buf)
         return JS_EXCEPTION;
     host_take(buf);
     buf[out_len] = 0;
 
-    JSValue ret;
-    switch (code) {
-    case BRIDGE_OK:
-        ret = JS_ParseJSON(ctx, buf, out_len, "<tool result>");
-        break;
-    case BRIDGE_HOST_ERROR:
-        ret = throw_error(ctx, buf, out_len);
-        break;
-    default:
-        st.aborted = 1;
-        JS_ThrowInternalError(ctx, "%s", buf);
-        JSValue exc = JS_GetException(ctx);
-        JS_SetUncatchableError(ctx, exc);
-        ret = JS_Throw(ctx, exc);
-        break;
-    }
+    JSValue ret = code == BRIDGE_OK
+        ? JS_ParseJSON(ctx, buf, out_len, "<tool result>")
+        : throw_tool_error(ctx, buf, out_len);
     js_free(ctx, buf);
     return ret;
 }
@@ -443,35 +456,55 @@ static int is_stack_overflow(JSContext *ctx, JSValueConst exc)
 
 /* Классификация исключения. Флаги памяти и моста важнее текста исключения:
  * скрипт мог перехватить первое исключение и бросить своё. */
+/* Итог по флагам песочницы; -1 — флагов нет, решает само исключение. */
+static int status_from_flags(void)
+{
+    if (st.oom)
+        return ST_MEMORY;
+    if (st.aborted)
+        return ST_ABORTED;
+    if (st.timed_out)
+        return ST_INTERRUPTED;
+    return -1;
+}
+
+/* Классификация исключения. Флаги важнее текста исключения: скрипт мог
+ * перехватить первое исключение и бросить своё. Текст и стек исключения
+ * получаются вызовом кода скрипта (toString, геттеры), который тоже может
+ * упереться в срок, поэтому флаги и срок проверяются ещё раз после них. */
 static int report_exception(JSContext *ctx, int syntax)
 {
     JSValue exc = JS_GetException(ctx);
-    int status;
-    if (st.timed_out)
+    int status = status_from_flags();
+    if (status < 0 && JS_IsUncatchableError(ctx, exc))
         status = ST_INTERRUPTED;
-    else if (st.oom)
-        status = ST_MEMORY;
-    else if (st.aborted)
-        status = ST_ABORTED;
-    else if (JS_IsUncatchableError(ctx, exc))
-        status = ST_INTERRUPTED;
-    else if (syntax)
+    if (status >= 0) {
+        JS_FreeValue(ctx, exc);
+        return status;
+    }
+
+    output_value_string(ctx, OUT_ERROR, exc);
+    if (JS_IsError(ctx, exc)) {
+        JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
+        if (JS_IsException(stack))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        else if (JS_IsString(stack))
+            output_value_string(ctx, OUT_STACK, stack);
+        JS_FreeValue(ctx, stack);
+    }
+    if (syntax)
         status = ST_SYNTAX;
     else if (is_stack_overflow(ctx, exc))
         status = ST_STACK;
     else
         status = ST_SCRIPT;
-
-    if (status != ST_MEMORY && status != ST_INTERRUPTED) {
-        output_value_string(ctx, OUT_ERROR, exc);
-        if (JS_IsError(ctx, exc)) {
-            JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
-            if (JS_IsString(stack))
-                output_value_string(ctx, OUT_STACK, stack);
-            JS_FreeValue(ctx, stack);
-        }
-    }
     JS_FreeValue(ctx, exc);
+
+    int late = status_from_flags();
+    if (late >= 0)
+        return late;
+    if (host_interrupt())
+        return ST_INTERRUPTED;
     return status;
 }
 
@@ -491,9 +524,10 @@ static int finish_value(JSContext *ctx, JSValue v)
 {
     /* Скрипт мог перехватить отказ по памяти или по мосту и успеть
      * вернуть значение до следующей проверки прерывания. */
-    if (st.timed_out || st.oom || st.aborted) {
+    int flagged = status_from_flags();
+    if (flagged >= 0) {
         JS_FreeValue(ctx, v);
-        return st.timed_out ? ST_INTERRUPTED : st.oom ? ST_MEMORY : ST_ABORTED;
+        return flagged;
     }
     /* Срок мог истечь во время последней встроенной функции: не тратим
      * время на сериализацию результата. */
@@ -561,6 +595,13 @@ EXPORT("sb_free") void sb_free(void *p)
 EXPORT("sb_peak") uint64_t sb_peak(void)
 {
     return st.peak;
+}
+
+/* Сколько раз за последний запуск аллокатор спрашивал хост о сроке
+ * (для теста, что опрос в аллокаторе включён). */
+EXPORT("sb_alloc_polls") uint32_t sb_alloc_polls(void)
+{
+    return st.alloc_polls;
 }
 
 /* Сколько байт рантайма осталось неосвобождённым после последнего запуска

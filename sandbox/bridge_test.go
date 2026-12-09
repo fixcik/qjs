@@ -57,14 +57,14 @@ func TestUnknownToolIsTypeError(t *testing.T) {
 
 func TestHostErrorBecomesCatchableException(t *testing.T) {
 	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
-		return nil, errors.New("tool failed: 404")
+		return nil, &sandbox.ToolError{Code: "not_found", Message: "tool failed: 404"}
 	})
 	res := mustOK(t, sandbox.Request{
-		Source: `try { tools.get({}) } catch (e) { (e instanceof Error) + ":" + e.message }`,
+		Source: `try { tools.get({}) } catch (e) { (e instanceof Error) + ":" + e.message + ":" + e.code }`,
 		Tools:  []string{"get"},
 		Host:   host,
 	})
-	if string(res.Value) != `"true:tool failed: 404"` {
+	if string(res.Value) != `"true:tool failed: 404:not_found"` {
 		t.Fatalf("unexpected result %s", res.Value)
 	}
 
@@ -130,8 +130,9 @@ func (j *journal) recorder(live sandbox.Host) sandbox.Host {
 	return sandbox.HostFunc(func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 		res, err := live.Call(ctx, name, args)
 		e := journalEntry{Name: name, Args: string(args), Result: res}
-		if err != nil {
-			e.Err = err.Error()
+		var te *sandbox.ToolError
+		if errors.As(err, &te) {
+			e.Err = te.Message
 		}
 		j.mu.Lock()
 		j.entries = append(j.entries, e)
@@ -153,7 +154,7 @@ func (j *journal) replayer() sandbox.Host {
 			return nil, fmt.Errorf("replay: diverged at call %d: %s(%s)", j.next, name, args)
 		}
 		if e.Err != "" {
-			return nil, errors.New(e.Err)
+			return nil, &sandbox.ToolError{Code: "busy", Message: e.Err}
 		}
 		return e.Result, nil
 	})
@@ -164,7 +165,7 @@ func TestReplayFromJournalGivesSameResult(t *testing.T) {
 	live := sandbox.HostFunc(func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 		calls++
 		if calls == 2 {
-			return nil, errors.New("transient")
+			return nil, &sandbox.ToolError{Code: "busy", Message: "transient"}
 		}
 		return json.RawMessage(fmt.Sprintf(`{"n":%d,"echo":%s}`, calls*10, args)), nil
 	})
@@ -216,5 +217,111 @@ func TestHostAbortCannotBeCaught(t *testing.T) {
 	}
 	if calls != 1 || res.Value != nil {
 		t.Fatalf("script continued after abort: calls=%d value=%s", calls, res.Value)
+	}
+}
+
+// Любая ошибка хоста, кроме *ToolError, — обрыв, даже без Abort.
+func TestPlainHostErrorIsAbort(t *testing.T) {
+	errDown := errors.New("upstream is down")
+	var logged bool
+	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return nil, fmt.Errorf("wrapped: %w", errDown)
+	})
+	res, err := run(t, sandbox.Request{
+		Source: `try { tools.x() } catch (e) { console.log("caught") } "survived"`,
+		Tools:  []string{"x"},
+		Host:   host,
+	})
+	wantKind(t, err, sandbox.KindHostAbort)
+	logged = len(res.Logs) > 0
+	if !errors.Is(err, errDown) || logged {
+		t.Fatalf("want an uncaught abort with the host cause, got %v, logs %q", err, res.Logs)
+	}
+}
+
+// Обрыв не перехватывается: catch не выполняется (рубеж — неперехватываемая
+// ошибка в самом мосте, а не проверка итога в конце).
+func TestBridgeLimitIsNotCaught(t *testing.T) {
+	echo := sandbox.HostFunc(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+		return args, nil
+	})
+	res, err := run(t, sandbox.Request{
+		Source: `tools.t(1); try { tools.t(2) } catch (e) { console.log("caught") } 0`,
+		Tools:  []string{"t"},
+		Host:   echo,
+		Limits: sandbox.Limits{MaxBridgeCalls: 1},
+	})
+	wantKind(t, err, sandbox.KindBridgeLimit)
+	if len(res.Logs) != 0 {
+		t.Fatalf("catch block ran after the bridge limit: %q", res.Logs)
+	}
+}
+
+// Причина обрыва сохраняется, даже если одновременно сработал предел
+// памяти или истёк срок.
+func TestHostAbortCauseSurvivesOtherLimits(t *testing.T) {
+	big := errors.New(strings.Repeat("x", 200<<10))
+	_, err := run(t, sandbox.Request{
+		Source: `tools.x()`,
+		Tools:  []string{"x"},
+		Host: sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+			return nil, sandbox.Abort(big)
+		}),
+		Limits: sandbox.Limits{Memory: 70 << 10},
+	})
+	wantKind(t, err, sandbox.KindHostAbort)
+	if !errors.Is(err, big) {
+		t.Fatalf("lost the abort cause under the memory limit: %v", err)
+	}
+
+}
+
+func TestToolErrorIsTrimmedToUTF8Boundary(t *testing.T) {
+	msg := strings.Repeat("ж", 50<<10) // 100 КиБ кириллицы
+	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return nil, &sandbox.ToolError{Code: "big", Message: msg}
+	})
+	res := mustOK(t, sandbox.Request{
+		Source: `try { tools.x() } catch (e) { [e.message.length, e.message.endsWith("ж"), e.code] }`,
+		Tools:  []string{"x"},
+		Host:   host,
+		Limits: sandbox.Limits{Memory: 4 << 20},
+	})
+	if string(res.Value) != `[8192,true,"big"]` {
+		t.Fatalf("want 16 KiB of whole runes, got %s", res.Value)
+	}
+
+	huge := strings.Repeat("e", 50<<20)
+	host = sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return nil, &sandbox.ToolError{Message: huge}
+	})
+	res = mustOK(t, sandbox.Request{
+		Source: `try { tools.x() } catch (e) { e.message.length }`,
+		Tools:  []string{"x"},
+		Host:   host,
+		Limits: sandbox.Limits{Memory: 4 << 20},
+	})
+	if string(res.Value) != "16384" {
+		t.Fatalf("want a 16 KiB message, got %s", res.Value)
+	}
+}
+
+// Отмена контекста во время Host.Call без try/catch — timeout с причиной
+// отмены, а не ошибка скрипта.
+func TestCancelDuringHostCallWithoutCatch(t *testing.T) {
+	for _, src := range []string{`tools.x()`, `tools.x(); for (;;) {}`, `const r = tools.x(); r`} {
+		t.Run(src, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			host := sandbox.HostFunc(func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+				cancel()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			_, err := testEngine.Run(ctx, sandbox.Request{Source: src, Tools: []string{"x"}, Host: host})
+			wantKind(t, err, sandbox.KindTimeout)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want context.Canceled cause, got %v", err)
+			}
+		})
 	}
 }

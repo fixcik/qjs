@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -34,8 +35,11 @@ const (
 // Options — настройки движка.
 type Options struct {
 	// PoolSize — сколько простаивающих экземпляров держать для повторного
-	// использования. По умолчанию GOMAXPROCS. Одновременных запусков может
-	// быть больше: лишние экземпляры создаются и закрываются по ходу.
+	// использования. 0 — GOMAXPROCS. Отрицательное значение — режим
+	// «экземпляр на запуск»: каждый запуск идёт на свежем экземпляре, который
+	// закрывается после него (линейная память не переходит между запусками,
+	// цена — создание экземпляра, ~0,14 мс). Одновременных запусков может быть
+	// больше PoolSize: лишние экземпляры создаются и закрываются по ходу.
 	PoolSize int
 	// MaxMemoryBytes — предел линейной памяти одного экземпляра wasm
 	// (куча QuickJS, теневой стек 2 МиБ, служебные данные). По умолчанию 128 МиБ.
@@ -60,15 +64,21 @@ type Engine struct {
 	pool      chan *instance
 	maxMemory uint64
 
-	created    atomic.Int64
-	lastLeaked atomic.Uint64
+	created        atomic.Int64
+	lastLeaked     atomic.Uint64
+	lastStartPages atomic.Uint32
+	lastAllocPolls atomic.Uint32
 }
 
 // NewEngine компилирует qjs.wasm. Компиляция — самая дорогая часть
 // (сотни миллисекунд), поэтому движок создают один раз на процесс.
 func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
-	if opts.PoolSize <= 0 {
+	switch {
+	case opts.PoolSize == 0:
 		opts.PoolSize = runtime.GOMAXPROCS(0)
+	case opts.PoolSize < 0:
+		// Небуферизованный канал: release не найдёт получателя и закроет экземпляр.
+		opts.PoolSize = 0
 	}
 	if opts.MaxMemoryBytes == 0 {
 		opts.MaxMemoryBytes = 128 << 20
@@ -123,33 +133,24 @@ func Run(ctx context.Context, req Request) (Result, error) {
 // как *Error (и лежит в Result.Error); прочие ошибки — неверный запрос или
 // сбой самого движка.
 func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
-	limits := req.Limits.withDefaults()
-	if err := limits.validate(e.maxMemory); err != nil {
-		return Result{}, err
-	}
-	input := []byte(req.Input)
-	if len(input) == 0 {
-		input = []byte("null")
-	} else if !json.Valid(input) {
-		return Result{}, errors.New("sandbox: Input is not valid JSON")
-	}
-	tools, err := encodeTools(req.Tools)
+	p, err := e.prepare(req)
 	if err != nil {
 		return Result{}, err
 	}
-
-	if err := ctx.Err(); err != nil {
-		e := &Error{Kind: KindTimeout, Message: err.Error(), cause: err}
+	if ctx.Err() != nil {
+		cause := context.Cause(ctx)
+		e := &Error{Kind: KindTimeout, Message: cause.Error(), cause: cause}
 		return Result{Error: e}, e
 	}
 	inst, err := e.acquire(ctx)
 	if err != nil {
 		return Result{}, err
 	}
+	e.lastStartPages.Store(inst.mod.Memory().Size() / wasmPageSize)
 
-	st := &runState{ctx: ctx, req: &req, limits: limits, start: time.Now()}
+	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now()}
 	inst.state = st
-	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), req.Source, input, tools, limits, req.Seed)
+	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), p, req.Seed)
 	st.usage.Duration = time.Since(st.start)
 	st.usage.JSDuration = st.usage.Duration - st.usage.BridgeDuration
 	inst.state = nil
@@ -159,6 +160,7 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("sandbox: run: %w", err)
 	}
 	e.lastLeaked.Store(inst.leaked)
+	e.lastAllocPolls.Store(inst.allocPolls)
 	if inst.leaked != 0 {
 		// Рантайм освободился не целиком: экземпляр больше не используем.
 		inst.close()
@@ -166,6 +168,45 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 		e.release(inst)
 	}
 	return st.result(status)
+}
+
+// prepared — проверенный и закодированный для sb_run запрос.
+type prepared struct {
+	limits Limits
+	source []byte
+	input  []byte
+	tools  []byte
+}
+
+// Часы скрипта идут через WASI clock_time_get — беззнаковые наносекунды от
+// начала эпохи, поэтому Now вне [1970, 2262) не представим.
+var (
+	minNow = time.Unix(0, 0)
+	maxNow = time.Unix(0, math.MaxInt64)
+)
+
+func (e *Engine) prepare(req Request) (prepared, error) {
+	p := prepared{limits: req.Limits.withDefaults(), source: []byte(req.Source), input: []byte(req.Input)}
+	if err := p.limits.validate(e.maxMemory); err != nil {
+		return p, err
+	}
+	if !req.Now.IsZero() && (req.Now.Before(minNow) || req.Now.After(maxNow)) {
+		return p, fmt.Errorf("sandbox: Now %v is outside [%v, %v]", req.Now, minNow.UTC(), maxNow.UTC())
+	}
+	if len(p.input) == 0 {
+		p.input = []byte("null")
+	} else if !json.Valid(p.input) {
+		return p, errors.New("sandbox: Input is not valid JSON")
+	}
+	if req.AsFunction {
+		// Обёртка на той же первой строке: номера строк в стеке и в
+		// синтаксических ошибках не сдвигаются (сдвигается только колонка
+		// первой строки).
+		p.source = []byte("(async function () {" + req.Source + "\n})()")
+	}
+	var err error
+	p.tools, err = encodeTools(req.Tools)
+	return p, err
 }
 
 func encodeTools(names []string) ([]byte, error) {
@@ -204,14 +245,17 @@ func (e *Engine) release(inst *instance) {
 
 // instance — экземпляр модуля wasm. Используется одним запуском за раз.
 type instance struct {
-	mod    api.Module
-	alloc  api.Function
-	free   api.Function
-	runFn  api.Function
-	peak   api.Function
-	leak   api.Function
-	state  *runState
-	leaked uint64
+	mod   api.Module
+	alloc api.Function
+	free  api.Function
+	runFn api.Function
+	peak  api.Function
+	leak  api.Function
+	polls api.Function
+	state *runState
+
+	leaked     uint64
+	allocPolls uint32
 }
 
 func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModule) (*instance, error) {
@@ -229,6 +273,7 @@ func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModul
 	inst.runFn = mod.ExportedFunction("sb_run")
 	inst.peak = mod.ExportedFunction("sb_peak")
 	inst.leak = mod.ExportedFunction("sb_leaked")
+	inst.polls = mod.ExportedFunction("sb_alloc_polls")
 	return inst, nil
 }
 
@@ -253,29 +298,29 @@ func (i *instance) put(ctx context.Context, b []byte) (uint32, error) {
 	return ptr, nil
 }
 
-func (i *instance) run(ctx context.Context, src string, input, tools []byte, l Limits, seed uint64) (int32, error) {
+func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, error) {
 	// Буферы запроса копируются до запуска. Контекст копирования не
 	// отменяется вместе с запуском, чтобы отмена не оборвала служебные вызовы.
 	bg := context.WithoutCancel(ctx)
 	var ptrs [3]uint32
-	for n, b := range [][]byte{[]byte(src), input, tools} {
-		p, err := i.put(bg, b)
+	for n, b := range [][]byte{p.source, p.input, p.tools} {
+		ptr, err := i.put(bg, b)
 		if err != nil {
 			return 0, err
 		}
-		ptrs[n] = p
+		ptrs[n] = ptr
 	}
 	defer func() {
-		for _, p := range ptrs {
-			_, _ = i.free.Call(bg, uint64(p))
+		for _, ptr := range ptrs {
+			_, _ = i.free.Call(bg, uint64(ptr))
 		}
 	}()
 
 	res, err := i.runFn.Call(ctx,
-		uint64(ptrs[0]), uint64(len(src)),
-		uint64(ptrs[1]), uint64(len(input)),
-		uint64(ptrs[2]), uint64(len(tools)),
-		l.Memory, uint64(l.StackBytes), seed)
+		uint64(ptrs[0]), uint64(len(p.source)),
+		uint64(ptrs[1]), uint64(len(p.input)),
+		uint64(ptrs[2]), uint64(len(p.tools)),
+		p.limits.Memory, uint64(p.limits.StackBytes), seed)
 	if err != nil {
 		return 0, err
 	}
@@ -284,6 +329,9 @@ func (i *instance) run(ctx context.Context, src string, input, tools []byte, l L
 	}
 	if r, err := i.leak.Call(bg); err == nil {
 		i.leaked = r[0]
+	}
+	if r, err := i.polls.Call(bg); err == nil {
+		i.allocPolls = uint32(r[0])
 	}
 	return int32(res[0]), nil
 }

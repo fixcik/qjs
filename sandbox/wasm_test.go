@@ -77,7 +77,7 @@ func TestCaughtOutOfMemoryStillFailsTheRun(t *testing.T) {
 func TestLongHostErrorIsNotTruncated(t *testing.T) {
 	msg := strings.Repeat("e", 1000)
 	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
-		return nil, errors.New(msg)
+		return nil, &sandbox.ToolError{Message: msg}
 	})
 	res := mustOK(t, sandbox.Request{Source: `try { tools.x() } catch (e) { e.message.length }`, Tools: []string{"x"}, Host: host})
 	if string(res.Value) != "1000" {

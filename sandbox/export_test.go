@@ -45,3 +45,9 @@ func FreshInstancePages(ctx context.Context, e *Engine) (uint32, error) {
 	defer inst.close()
 	return inst.mod.Memory().Size() / wasmPageSize, nil
 }
+
+// LastStartPages — размер линейной памяти экземпляра в начале последнего запуска.
+func LastStartPages(e *Engine) uint32 { return e.lastStartPages.Load() }
+
+// LastAllocPolls — сколько раз аллокатор спрашивал хост о сроке в последнем запуске.
+func LastAllocPolls(e *Engine) uint32 { return e.lastAllocPolls.Load() }
