@@ -84,7 +84,8 @@ fetch() {
   fi
   got=$(sha256 "$cached")
   if [[ "$got" != "$want" ]]; then
-    echo "checksum mismatch for $name: got $got, want $want" >&2
+    echo "checksum mismatch for $name: got $got, want $want; removing the cached archive" >&2
+    rm -f "$cached"
     exit 1
   fi
   mkdir -p "$dest"
