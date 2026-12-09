@@ -212,7 +212,12 @@ static int interrupt_handler(JSRuntime *rt, void *opaque)
 {
     if (st.oom || st.aborted || st.timed_out)
         return 1;
-    return host_interrupt();
+    /* Флаг нужен хосту (sb_flags), чтобы не вернуть экземпляр в пул. */
+    if (host_interrupt()) {
+        st.timed_out = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* xorshift64*: тот же генератор, что у QuickJS, но зерно задаёт хост. */
@@ -610,6 +615,13 @@ EXPORT("sb_peak") uint64_t sb_peak(void)
 EXPORT("sb_alloc_polls") uint32_t sb_alloc_polls(void)
 {
     return st.alloc_polls;
+}
+
+/* Флаги последнего запуска: 1 — отказ по памяти, 2 — обрыв, 4 — истёк срок.
+ * Читает только глобальные поля, поэтому годится и после ловушки wasm. */
+EXPORT("sb_flags") uint32_t sb_flags(void)
+{
+    return (st.oom ? 1u : 0) | (st.aborted ? 2u : 0) | (st.timed_out ? 4u : 0);
 }
 
 /* Сколько байт рантайма осталось неосвобождённым после последнего запуска
