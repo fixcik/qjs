@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -90,7 +91,12 @@ func (st *runState) expired() bool {
 	if st.ctx.Err() != nil {
 		return true
 	}
-	return time.Since(st.start)-st.usage.BridgeDuration > st.limits.Timeout
+	return st.jsTime() > st.limits.Timeout
+}
+
+// jsTime — часы бюджета: время запуска без времени внутри Host.Call.
+func (st *runState) jsTime() time.Duration {
+	return time.Since(st.start) - st.usage.BridgeDuration
 }
 
 func read(mod api.Module, ptr, n uint32) []byte {
@@ -132,6 +138,11 @@ func (st *runState) call(name string, args []byte) (int32, []byte) {
 	res, err := st.req.Host.Call(st.ctx, name, json.RawMessage(append([]byte(nil), args...)))
 	st.usage.BridgeDuration += time.Since(callStart)
 	if err != nil {
+		var ab *abortError
+		if errors.As(err, &ab) {
+			st.abort = &Error{Kind: KindHostAbort, Message: ab.err.Error(), cause: ab.err}
+			return bridgeAbort, []byte(st.abort.Message)
+		}
 		return bridgeHostError, []byte(err.Error())
 	}
 	if len(res) > l.MaxBridgeResultBytes {
@@ -214,7 +225,7 @@ func (st *runState) result(status int32) (Result, error) {
 	case stStack:
 		e = &Error{Kind: KindStack, Message: st.errText, Stack: st.stack}
 	case stMemory:
-		e = &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.MemoryBytes)}
+		e = &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.Memory)}
 	case stInterrupted:
 		e = st.timeoutError()
 	case stAborted:

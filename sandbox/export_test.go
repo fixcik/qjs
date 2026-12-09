@@ -34,3 +34,14 @@ func NewInstanceAndClose(ctx context.Context, e *Engine) error {
 	inst.close()
 	return nil
 }
+
+// FreshInstancePages — размер линейной памяти только что созданного
+// экземпляра (после _initialize) в страницах.
+func FreshInstancePages(ctx context.Context, e *Engine) (uint32, error) {
+	inst, err := newInstance(ctx, e.rt, e.module)
+	if err != nil {
+		return 0, err
+	}
+	defer inst.close()
+	return inst.mod.Memory().Size() / wasmPageSize, nil
+}

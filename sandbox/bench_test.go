@@ -108,3 +108,51 @@ func BenchmarkBridge20x20KB(b *testing.B) {
 	b.ReportMetric(float64(js.Nanoseconds())/float64(b.N), "js-ns/op")
 	b.ReportMetric(float64(bridge.Nanoseconds())/float64(b.N), "bridge-ns/op")
 }
+
+// Память: базовый расход пустого экземпляра и пик на типичном скрипте.
+// peak-B — пик рантайма QuickJS (то, что ограничивает Limits.Memory),
+// wasm-B — линейная память экземпляра (то, что держит процесс).
+func BenchmarkMemoryFootprint(b *testing.B) {
+	ctx := context.Background()
+	payload := json.RawMessage(`{"data":"` + strings.Repeat("x", 20<<10) + `"}`)
+	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return payload, nil
+	})
+	cases := []struct {
+		name string
+		req  sandbox.Request
+	}{
+		{"empty_eval", sandbox.Request{Source: ``}},
+		{"bridge_20x20KB", sandbox.Request{
+			Source: `const arg = {data: "y".repeat(20 * 1024)}; const out = [];
+				for (let i = 0; i < 20; i++) out.push(tools.fetch(arg).data);
+				out.reduce((n, s) => n + s.length, 0)`,
+			Tools: []string{"fetch"},
+			Host:  host,
+		}},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			e, err := sandbox.NewEngine(ctx, sandbox.Options{PoolSize: 1})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer e.Close(ctx)
+			fresh, err := sandbox.FreshInstancePages(ctx, e)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var peak uint64
+			for b.Loop() {
+				res, err := e.Run(ctx, c.req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				peak = res.Usage.PeakMemoryBytes
+			}
+			b.ReportMetric(float64(peak), "peak-B")
+			b.ReportMetric(float64(fresh)*65536, "fresh-wasm-B")
+			b.ReportMetric(float64(sandbox.MemoryPages(e))*65536, "wasm-B")
+		})
+	}
+}

@@ -69,7 +69,7 @@ func TestInstanceIsReplacedAfterFailure(t *testing.T) {
 func TestCaughtOutOfMemoryStillFailsTheRun(t *testing.T) {
 	_, err := run(t, sandbox.Request{
 		Source: `let a = []; try { for (;;) a.push(new Array(1e5).fill(1)) } catch (e) {} a = null; "ok"`,
-		Limits: sandbox.Limits{MemoryBytes: 4 << 20},
+		Limits: sandbox.Limits{Memory: 4 << 20},
 	})
 	wantKind(t, err, sandbox.KindMemory)
 }

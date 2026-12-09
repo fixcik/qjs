@@ -43,7 +43,7 @@ func TestDeadlineStopsLongNativeCalls(t *testing.T) {
 		t.Run(src, func(t *testing.T) {
 			const timeout = 20 * time.Millisecond
 			start := time.Now()
-			_, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: timeout, MemoryBytes: 100 << 20}})
+			_, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: timeout, Memory: 100 << 20}})
 			wantKind(t, err, sandbox.KindTimeout)
 			if el := time.Since(start); el > timeout+500*time.Millisecond {
 				t.Fatalf("native call stopped %v after start, the deadline was %v", el, timeout)
@@ -59,7 +59,7 @@ func TestDeadlineStopsLoopOfNativeCalls(t *testing.T) {
 	start := time.Now()
 	_, err := run(t, sandbox.Request{
 		Source: `const a = new Float64Array(4e6); for (;;) { a.reverse(); a.sort() }`,
-		Limits: sandbox.Limits{Timeout: timeout, MemoryBytes: 64 << 20},
+		Limits: sandbox.Limits{Timeout: timeout, Memory: 64 << 20},
 	})
 	wantKind(t, err, sandbox.KindTimeout)
 	if el := time.Since(start); el > 5*time.Second {
@@ -102,8 +102,9 @@ func TestTimeoutExcludesHostCallTime(t *testing.T) {
 	if string(res.Value) != "3" {
 		t.Fatalf("unexpected result %s", res.Value)
 	}
-	if res.Usage.Duration <= timeout || res.Usage.BridgeDuration < 3*timeout {
-		t.Fatalf("want wall time over the limit, got duration %v, bridge %v", res.Usage.Duration, res.Usage.BridgeDuration)
+	u := res.Usage
+	if u.Duration <= timeout || u.BridgeDuration < 3*timeout || u.JSDuration >= timeout || u.JSDuration+u.BridgeDuration != u.Duration {
+		t.Fatalf("want wall time over the limit and JS time under it, got %+v", u)
 	}
 
 	// Бесконечный цикл после медленного тула всё равно останавливается.
@@ -188,7 +189,7 @@ func TestMemoryLimit(t *testing.T) {
 		`let a = []; for (;;) { try { a.push(new Array(1e5).fill(1)) } catch (e) {} }`,
 	} {
 		t.Run(src, func(t *testing.T) {
-			res, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{MemoryBytes: 8 << 20, Timeout: 10 * time.Second}})
+			res, err := run(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Memory: 8 << 20, Timeout: 10 * time.Second}})
 			wantKind(t, err, sandbox.KindMemory)
 			if res.Usage.PeakMemoryBytes == 0 || res.Usage.PeakMemoryBytes > 8<<20 {
 				t.Fatalf("peak memory %d outside (0, 8MiB]", res.Usage.PeakMemoryBytes)

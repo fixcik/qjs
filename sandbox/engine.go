@@ -39,7 +39,7 @@ type Options struct {
 	PoolSize int
 	// MaxMemoryBytes — предел линейной памяти одного экземпляра wasm
 	// (куча QuickJS, теневой стек 2 МиБ, служебные данные). По умолчанию 128 МиБ.
-	// Limits.MemoryBytes запроса не может быть больше MaxMemoryBytes - 16 МиБ.
+	// Limits.Memory запроса не может быть больше MaxMemoryBytes - 16 МиБ.
 	MaxMemoryBytes uint64
 
 	// closeOnContextDone включает WithCloseOnContextDone у wazero; нужен
@@ -150,6 +150,7 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	inst.state = st
 	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), req.Source, input, tools, limits, req.Seed)
 	st.usage.Duration = time.Since(st.start)
+	st.usage.JSDuration = st.usage.Duration - st.usage.BridgeDuration
 	inst.state = nil
 	if err != nil {
 		// Ловушка wasm или сбой обвязки: состояние экземпляра неизвестно.
@@ -273,7 +274,7 @@ func (i *instance) run(ctx context.Context, src string, input, tools []byte, l L
 		uint64(ptrs[0]), uint64(len(src)),
 		uint64(ptrs[1]), uint64(len(input)),
 		uint64(ptrs[2]), uint64(len(tools)),
-		l.MemoryBytes, uint64(l.StackBytes), seed)
+		l.Memory, uint64(l.StackBytes), seed)
 	if err != nil {
 		return 0, err
 	}

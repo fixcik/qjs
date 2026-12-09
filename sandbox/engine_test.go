@@ -90,7 +90,7 @@ func TestNoLeaksAcrossRuns(t *testing.T) {
 		for _, src := range scripts {
 			_, _ = e.Run(context.Background(), sandbox.Request{
 				Source: src, Tools: []string{"echo"}, Host: host,
-				Limits: sandbox.Limits{MemoryBytes: 4 << 20, Timeout: 20 * time.Millisecond},
+				Limits: sandbox.Limits{Memory: 4 << 20, Timeout: 20 * time.Millisecond},
 			})
 			if leaked := sandbox.LastLeakedBytes(e); leaked != 0 {
 				t.Fatalf("%q left %d bytes of the runtime allocated", src, leaked)

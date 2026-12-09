@@ -10,8 +10,10 @@ type Limits struct {
 	// Timeout — время исполнения JS без времени внутри Host.Call. Общий
 	// предел по стене хост задаёт отменой контекста Run.
 	Timeout time.Duration
-	// MemoryBytes — память рантайма QuickJS.
-	MemoryBytes uint64
+	// Memory — предел памяти рантайма QuickJS в байтах. Хост задаёт его из
+	// своего конфига; базовый расход и пики на типичных скриптах —
+	// docs/sandbox-results.md.
+	Memory uint64
 	// StackBytes — стек QuickJS; не больше MaxStackBytes.
 	StackBytes uint32
 	// MaxBridgeCalls — число вызовов tools.* за запуск.
@@ -34,7 +36,7 @@ const MaxStackBytes = 1536 << 10
 // DefaultLimits — значения по умолчанию.
 var DefaultLimits = Limits{
 	Timeout:              time.Second,
-	MemoryBytes:          32 << 20,
+	Memory:               64 << 20,
 	StackBytes:           1 << 20,
 	MaxBridgeCalls:       50,
 	MaxBridgeArgBytes:    64 << 10,
@@ -48,8 +50,8 @@ func (l Limits) withDefaults() Limits {
 	if l.Timeout > 0 {
 		d.Timeout = l.Timeout
 	}
-	if l.MemoryBytes > 0 {
-		d.MemoryBytes = l.MemoryBytes
+	if l.Memory > 0 {
+		d.Memory = l.Memory
 	}
 	if l.StackBytes > 0 {
 		d.StackBytes = l.StackBytes
@@ -76,8 +78,8 @@ func (l Limits) validate(maxMemory uint64) error {
 	if l.StackBytes > MaxStackBytes {
 		return fmt.Errorf("sandbox: StackBytes %d exceeds %d", l.StackBytes, MaxStackBytes)
 	}
-	if l.MemoryBytes > maxMemory {
-		return fmt.Errorf("sandbox: MemoryBytes %d exceeds engine limit %d", l.MemoryBytes, maxMemory)
+	if l.Memory > maxMemory {
+		return fmt.Errorf("sandbox: Memory %d exceeds engine limit %d", l.Memory, maxMemory)
 	}
 	return nil
 }

@@ -195,3 +195,26 @@ func TestReplayFromJournalGivesSameResult(t *testing.T) {
 		t.Fatalf("replay used %d of %d entries", j.next, len(j.entries))
 	}
 }
+
+// Три исхода Host.Call: результат, перехватываемая ошибка тула и обрыв,
+// который скрипт перехватить не может.
+func TestHostAbortCannotBeCaught(t *testing.T) {
+	errDown := errors.New("upstream is down")
+	calls := 0
+	host := sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		calls++
+		return nil, sandbox.Abort(errDown)
+	})
+	res, err := run(t, sandbox.Request{
+		Source: `for (let i = 0; i < 5; i++) { try { tools.x() } catch (e) {} } "survived"`,
+		Tools:  []string{"x"},
+		Host:   host,
+	})
+	se := wantKind(t, err, sandbox.KindHostAbort)
+	if !errors.Is(err, errDown) || se.Message != "upstream is down" {
+		t.Fatalf("want the host error as the cause, got %v", err)
+	}
+	if calls != 1 || res.Value != nil {
+		t.Fatalf("script continued after abort: calls=%d value=%s", calls, res.Value)
+	}
+}
