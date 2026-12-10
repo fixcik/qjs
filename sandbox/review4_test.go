@@ -15,7 +15,9 @@ import (
 )
 
 // runBound — верхняя граница на возврат одного запуска в свипах: запуск,
-// который за неё не вернулся, считаем зависшим.
+// который за неё не вернулся, считаем зависшим. Свипы, где срок не
+// проверяется, задают Timeout в минуту: восемь одновременных запусков при
+// GOMAXPROCS=1 иначе упираются в срок по стене.
 const runBound = 10 * time.Second
 
 // sweep прогоняет n запусков в несколько потоков и проверяет каждый итог.
@@ -104,7 +106,7 @@ func TestTinyMemoryLimitsReturn(t *testing.T) {
 	sandbox.DisableMemoryFloor(e)
 	const from, to, step = 1 << 10, 160 << 10, 8
 	sweep(t, e, (to-from)/step+1, func(i int) sandbox.Request {
-		return sandbox.Request{Source: "1", Limits: sandbox.Limits{Memory: uint64(from + i*step)}}
+		return sandbox.Request{Source: "1", Limits: sandbox.Limits{Memory: uint64(from + i*step), Timeout: time.Minute}}
 	}, func(i int, res sandbox.Result, err error) error {
 		return okOr(res, err, "1", sandbox.KindMemory)
 	})
@@ -115,7 +117,7 @@ func TestTinyMemoryLimitsReturn(t *testing.T) {
 	}
 	for _, m := range []uint64{12800, 28080} {
 		sweep(t, e, 1, func(int) sandbox.Request {
-			return sandbox.Request{Source: "1", Limits: sandbox.Limits{Memory: m}}
+			return sandbox.Request{Source: "1", Limits: sandbox.Limits{Memory: m, Timeout: time.Minute}}
 		}, func(_ int, res sandbox.Result, err error) error {
 			if err := okOr(res, err, "1", sandbox.KindMemory); err != nil {
 				return fmt.Errorf("Memory %d: %w", m, err)
@@ -247,7 +249,7 @@ func TestBacktraceUnderMemoryPressure(t *testing.T) {
 let r = 0; for (let i = 0; i < 5; i++) { try { fooooooooooooooooooooooooooooooooooooooooooo(40) } catch (e) { r += e.stack.length } } r > 0`
 	const from, to, step = sandbox.MinMemory, 400 << 10, 97
 	sweep(t, e, (to-from)/step+1, func(i int) sandbox.Request {
-		return sandbox.Request{Source: src, Limits: sandbox.Limits{Memory: uint64(from + i*step)}}
+		return sandbox.Request{Source: src, Limits: sandbox.Limits{Memory: uint64(from + i*step), Timeout: time.Minute}}
 	}, func(i int, res sandbox.Result, err error) error {
 		return okOr(res, err, "true", sandbox.KindMemory, sandbox.KindScript)
 	})
