@@ -67,9 +67,12 @@ func TestDeadlineStopsNativeLoopsOverLength(t *testing.T) {
 func TestCancelStopsNativeLoopsOverLength(t *testing.T) {
 	for _, src := range nativeLoops {
 		t.Run(src, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			// Срок контекста много меньше времени, за которое String.raw
+			// доходит до предела памяти (~0,1 с при 112 МиБ): иначе исход
+			// решала бы гонка срока и предела.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 			defer cancel()
-			err := runBounded(t, ctx, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: time.Hour}}, 5*time.Second)
+			err := runBounded(t, ctx, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: time.Hour, Memory: 112 << 20}}, 5*time.Second)
 			wantKind(t, err, sandbox.KindTimeout)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("want the context deadline as the cause, got %v", err)
