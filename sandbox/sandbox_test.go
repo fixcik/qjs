@@ -44,6 +44,9 @@ func wantKind(t *testing.T, err error, kind sandbox.ErrorKind) *sandbox.Error {
 	if se.Kind != kind {
 		t.Fatalf("want kind %q, got %q (%s)", kind, se.Kind, se.Message)
 	}
+	if se.Trapped {
+		t.Fatalf("kind %q came from a wasm trap: %s", kind, se.Message)
+	}
 	return se
 }
 

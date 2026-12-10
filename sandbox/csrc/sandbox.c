@@ -73,7 +73,7 @@ typedef struct {
     int oom;
     int aborted;
     int timed_out;
-    int teardown; /* скрипт завершён: освобождение рантайма не ограничиваем */
+    int teardown; /* построение контекста или освобождение рантайма: без пределов */
     uint32_t allocs_since_poll;
     uint32_t alloc_polls; /* сколько раз аллокатор спрашивал хост о сроке */
     size_t bytes_since_poll;
@@ -131,6 +131,14 @@ static int over_limit(size_t add, size_t sub)
         return 0;
     /* Без переполнения: add бывает SIZE_MAX (переполненный размер массива). */
     return add > st.limit || st.used - sub > st.limit - add;
+}
+
+/* Предел шагов обхода списков сборщика в quickjs.c. Каждый объект
+ * сборщика — отдельное выделение не меньше 16 байт, поэтому объектов
+ * меньше used / 8; запас — на объекты вне учёта. */
+size_t sandbox_gc_walk_limit(void)
+{
+    return st.used / 8 + 1024;
 }
 
 static void *sb_js_malloc(void *opaque, size_t size)
@@ -643,8 +651,12 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
                                 uint64_t mem_limit, uint32_t stack_size, uint64_t seed)
 {
     memset(&st, 0, sizeof(st));
-    st.limit = mem_limit;
     st.rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    /* Рантайм и контекст строятся без предела памяти и без опроса срока:
+     * JS_AddIntrinsic* не сообщают об отказе выделения и оставили бы
+     * недостроенный контекст, а отказ в JS_NewContextRaw портил список
+     * сборщика. Предел сверяется после построения. */
+    st.teardown = 1;
 
     JSRuntime *rt = JS_NewRuntime2(&sb_malloc_funcs, NULL);
     if (!rt)
@@ -655,7 +667,12 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
 
     int status;
     JSContext *ctx = new_context(rt);
-    if (!ctx) {
+    st.teardown = 0;
+    st.limit = mem_limit;
+    if (ctx && st.limit && st.used > st.limit) {
+        st.oom = 1;
+        status = ST_MEMORY;
+    } else if (!ctx) {
         status = st.timed_out ? ST_INTERRUPTED : st.oom ? ST_MEMORY : ST_INTERNAL;
     } else if (install_globals(ctx, input, input_len, tools, tools_len) < 0) {
         status = report_exception(ctx, 0);

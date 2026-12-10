@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tetratelabs/wazero/sys"
 )
 
 // Обрыв от хоста важнее кода sb_run: если после обрыва сработал срок или
@@ -127,30 +129,54 @@ func TestTrapClassification(t *testing.T) {
 	newState := func() *runState {
 		return &runState{ctx: context.Background(), req: &Request{}, limits: DefaultLimits, start: time.Now()}
 	}
-	if e := newState().trapError(flagOOM); e == nil || e.Kind != KindMemory {
+	trap := errors.New("wasm error: unreachable")
+	if e := newState().trapError(flagOOM, trap); e == nil || e.Kind != KindMemory {
 		t.Fatalf("oom flag: want memory, got %v", e)
 	}
-	if e := newState().trapError(flagTimedOut); e == nil || e.Kind != KindTimeout {
+	if e := newState().trapError(flagTimedOut, trap); e == nil || e.Kind != KindTimeout {
 		t.Fatalf("deadline flag: want timeout, got %v", e)
 	}
 	late := newState()
 	late.start = time.Now().Add(-2 * DefaultLimits.Timeout)
-	if e := late.trapError(0); e == nil || e.Kind != KindTimeout {
+	if e := late.trapError(0, trap); e == nil || e.Kind != KindTimeout {
 		t.Fatalf("expired budget: want timeout, got %v", e)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cancelled := newState()
 	cancelled.ctx = ctx
-	if e := cancelled.trapError(flagOOM); e == nil || e.Kind != KindTimeout || !errors.Is(e, context.Canceled) {
+	if e := cancelled.trapError(flagOOM, trap); e == nil || e.Kind != KindTimeout || !errors.Is(e, context.Canceled) {
 		t.Fatalf("cancelled: want timeout with context.Canceled, got %v", e)
 	}
 	aborted := newState()
 	aborted.hostError(errors.New("stop"))
-	if e := aborted.trapError(flagAborted); e == nil || e.Kind != KindHostAbort {
+	if e := aborted.trapError(flagAborted, trap); e == nil || e.Kind != KindHostAbort {
 		t.Fatalf("host abort: want host_abort, got %v", e)
 	}
-	if e := newState().trapError(0); e != nil {
+	if e := newState().trapError(0, trap); e != nil {
 		t.Fatalf("no flags: want an engine failure, got %v", e)
+	}
+	if e := newState().trapError(flagTimedOut, trap); !e.Trapped {
+		t.Fatal("a trap outcome must be marked Trapped")
+	}
+	closed := newState()
+	closed.ctx = ctx
+	if e := closed.trapError(0, sys.NewExitError(sys.ExitCodeContextCanceled)); e == nil || e.Trapped {
+		t.Fatalf("closing on a cancelled context is not a trap: %+v", e)
+	}
+	// Тот же порядок, что без ловушки: обрыв от хоста важнее памяти, память
+	// важнее предела моста.
+	hostAbort := newState()
+	hostAbort.hostError(errors.New("stop"))
+	if e := hostAbort.trapError(flagOOM|flagAborted, trap); e == nil || e.Kind != KindHostAbort {
+		t.Fatalf("host abort with oom: want host_abort, got %v", e)
+	}
+	bridge := newState()
+	bridge.abort = &Error{Kind: KindBridgeLimit, Message: "too many calls"}
+	if e := bridge.trapError(flagOOM|flagAborted, trap); e == nil || e.Kind != KindMemory {
+		t.Fatalf("bridge limit with oom: want memory, got %v", e)
+	}
+	if e := bridge.trapError(flagAborted, trap); e == nil || e.Kind != KindBridgeLimit {
+		t.Fatalf("bridge limit: want bridge_limit, got %v", e)
 	}
 }

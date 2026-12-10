@@ -55,9 +55,14 @@ type Options struct {
 	// Больше MaxEngineMemory нельзя: см. её описание.
 	MaxMemoryBytes uint64
 
-	// closeOnContextDone включает WithCloseOnContextDone у wazero; нужен
-	// только бенчмарку, который сравнивает его с обработчиком прерываний.
-	closeOnContextDone bool
+	// CloseOnContextDone включает WithCloseOnContextDone у wazero: отмена
+	// контекста Run обрывает гостя сразу, даже внутри долгого вызова на C
+	// или зациклившегося освобождения рантайма, и Run гарантированно
+	// возвращается. Цена — проверка в каждом цикле скомпилированного кода:
+	// плотный цикл JS в ~6,5 раза медленнее (Loop5M 2,06 с против 0,32 с).
+	// Без него Run возвращается, только когда гость сам дошёл до опроса срока
+	// (docs/sandbox-spec.md, «Возврат Run»).
+	CloseOnContextDone bool
 }
 
 const (
@@ -78,12 +83,14 @@ type Engine struct {
 	rt        wazero.Runtime
 	module    wazero.CompiledModule
 	pool      chan *instance
+	minMemory uint64 // MinMemory; тесты снимают её, чтобы проверить C ниже границы
 	maxMemory uint64
 
 	created        atomic.Int64
 	lastLeaked     atomic.Uint64
 	lastStartPages atomic.Uint32
 	lastAllocPolls atomic.Uint32
+	lastPolls      atomic.Uint64
 }
 
 // NewEngine компилирует qjs.wasm. Компиляция — самая дорогая часть
@@ -101,7 +108,7 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 	}
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(uint32(opts.MaxMemoryBytes / wasmPageSize)).
-		WithCloseOnContextDone(opts.closeOnContextDone)
+		WithCloseOnContextDone(opts.CloseOnContextDone)
 	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
 	if err := instantiateHostModules(ctx, rt); err != nil {
 		_ = rt.Close(ctx)
@@ -116,6 +123,7 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 		rt:        rt,
 		module:    cm,
 		pool:      make(chan *instance, opts.PoolSize),
+		minMemory: MinMemory,
 		maxMemory: opts.MaxMemoryBytes - reservedWasmMemory,
 	}, nil
 }
@@ -155,12 +163,15 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	if ctx.Err() != nil {
-		cause := context.Cause(ctx)
-		e := &Error{Kind: KindTimeout, Message: cause.Error(), cause: cause}
-		return Result{Error: e}, e
+		return cancelled(ctx)
 	}
 	inst, err := e.acquire(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			// С CloseOnContextDone отмена во время создания экземпляра
+			// обрывает _initialize: это исход срока, а не сбой движка.
+			return cancelled(ctx)
+		}
 		return Result{}, err
 	}
 	e.lastStartPages.Store(inst.mod.Memory().Size() / wasmPageSize)
@@ -171,10 +182,11 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	st.usage.Duration = time.Since(st.start)
 	st.usage.JSDuration = st.usage.Duration - st.usage.BridgeDuration
 	inst.state = nil
+	e.lastPolls.Store(st.polls)
 	if err != nil {
 		// Ловушка wasm или сбой обвязки: состояние экземпляра неизвестно.
 		inst.close()
-		if te := st.trapError(inst.flags); te != nil {
+		if te := st.trapError(inst.flags, err); te != nil {
 			// Ловушка при поднятом флаге предела — его исход: например,
 			// недосмотренный отказ выделения в C.
 			return Result{Error: te, Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage}, te
@@ -194,6 +206,13 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	return st.result(status)
 }
 
+// cancelled — исход запуска, контекст которого отменён до исполнения скрипта.
+func cancelled(ctx context.Context) (Result, error) {
+	cause := context.Cause(ctx)
+	e := &Error{Kind: KindTimeout, Message: cause.Error(), cause: cause}
+	return Result{Error: e}, e
+}
+
 // prepared — проверенный и закодированный для sb_run запрос.
 type prepared struct {
 	limits Limits
@@ -211,7 +230,7 @@ var (
 
 func (e *Engine) prepare(req Request) (prepared, error) {
 	p := prepared{limits: req.Limits.withDefaults(), source: []byte(req.Source), input: []byte(req.Input)}
-	if err := p.limits.validate(e.maxMemory); err != nil {
+	if err := p.limits.validate(e.minMemory, e.maxMemory); err != nil {
 		return p, err
 	}
 	if !req.Now.IsZero() && (req.Now.Before(minNow) || req.Now.After(maxNow)) {

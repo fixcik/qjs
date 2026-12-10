@@ -19,7 +19,7 @@ func MemoryPages(e *Engine) uint32 {
 // NewEngineCloseOnContextDone — движок с WithCloseOnContextDone у wazero
 // (для сравнения в бенчмарке).
 func NewEngineCloseOnContextDone(ctx context.Context) (*Engine, error) {
-	return NewEngine(ctx, Options{closeOnContextDone: true})
+	return NewEngine(ctx, Options{CloseOnContextDone: true})
 }
 
 // WasmBytes — встроенный qjs.wasm.
@@ -51,3 +51,16 @@ func LastStartPages(e *Engine) uint32 { return e.lastStartPages.Load() }
 
 // LastAllocPolls — сколько раз аллокатор спрашивал хост о сроке в последнем запуске.
 func LastAllocPolls(e *Engine) uint32 { return e.lastAllocPolls.Load() }
+
+// DisableMemoryFloor снимает MinMemory: тесты проверяют C на пределах ниже неё.
+func DisableMemoryFloor(e *Engine) { e.minMemory = 0 }
+
+// WithInterruptAt — запрос, в котором срок «истекает» на n-м опросе хоста
+// (n > 0): позиция прерывания задаётся точно, без часов.
+func WithInterruptAt(r Request, n uint64) Request {
+	r.interruptAt = n
+	return r
+}
+
+// LastPolls — сколько раз гость спрашивал хост о сроке в последнем запуске.
+func LastPolls(e *Engine) uint64 { return e.lastPolls.Load() }

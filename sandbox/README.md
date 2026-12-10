@@ -64,6 +64,14 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
   первой строке). Каждая строка лога стоит длину + 1 байт предела.
 - `Limits.MaxSourceBytes` — длина `Source`, по умолчанию 1 МиБ; длиннее — `KindSourceLimit`.
 - `Options.MaxMemoryBytes` — не больше `sandbox.MaxEngineMemory` (512 МиБ).
+- `Limits.Memory` — не меньше `sandbox.MinMemory` (256 КиБ), `Limits.StackBytes` — не меньше
+  `sandbox.MinStackBytes` (64 КиБ); меньшие значения — ошибка запроса.
+- `Options.CloseOnContextDone` — отмена `ctx` обрывает гостя сразу, даже внутри долгого вызова на C, и
+  `Run` гарантированно возвращается; цена — плотные циклы JS в ~6,5 раза медленнее. Без него `Run`
+  возвращается на ближайшем опросе срока; хосту, которому нужна гарантия, — этот флаг или сторож по стене
+  с перезапуском процесса (`docs/sandbox-spec.md`, «Возврат `Run`»).
+- `Error.Trapped` — исход определён по флагам после ловушки wasm (недосмотренный путь отказа в C);
+  экземпляр уже закрыт, такие исходы стоит считать отдельно.
 - `Request.Now` — от 1970 до 2262 года, иначе `Run` возвращает ошибку запроса.
 
 ### Рекомендуемый режим

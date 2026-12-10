@@ -13,6 +13,7 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/sys"
 )
 
 // Коды ответа моста (enum BRIDGE_* в csrc/sandbox.c).
@@ -55,6 +56,7 @@ type runState struct {
 
 	abort *Error // превышение предела моста
 	usage Usage
+	polls uint64 // опросы срока за запуск (для Request.interruptAt)
 }
 
 func stateFrom(ctx context.Context) *runState {
@@ -91,6 +93,10 @@ func hostInterrupt(ctx context.Context, _ api.Module, stack []uint64) {
 // Срок — время исполнения JS: время внутри Host.Call не считается, у тулов
 // свои сроки, а общий аварийный предел хост задаёт отменой контекста.
 func (st *runState) expired() bool {
+	st.polls++
+	if st.req.interruptAt > 0 && st.polls >= st.req.interruptAt {
+		return true
+	}
 	if st.ctx.Err() != nil {
 		return true
 	}
@@ -345,16 +351,31 @@ func (st *runState) timeoutError() *Error {
 	return &Error{Kind: KindTimeout, Message: fmt.Sprintf("JS execution time limit of %v exceeded", st.limits.Timeout), cause: ErrScriptTimeout}
 }
 
-// trapError — исход ловушки wasm по флагам sb_flags и часам Go; nil — сбой
-// движка без известной причины.
-func (st *runState) trapError(flags uint32) *Error {
+// trapError — исход ловушки wasm err по флагам sb_flags и часам Go; nil —
+// сбой движка без известной причины. Закрытие модуля по отмене контекста
+// (CloseOnContextDone) — штатный обрыв, Trapped у него не ставится.
+func (st *runState) trapError(flags uint32, err error) *Error {
+	e := st.trapOutcome(flags)
+	if e != nil {
+		var exit *sys.ExitError
+		e.Trapped = !errors.As(err, &exit)
+	}
+	return e
+}
+
+func (st *runState) trapOutcome(flags uint32) *Error {
+	// Порядок тот же, что у result без ловушки: отмена контекста
+	// вызывающего, обрыв от хоста, затем флаги в порядке status_from_flags
+	// из csrc/sandbox.c — память, обрыв моста, срок.
 	switch {
 	case st.ctx.Err() != nil:
 		return st.timeoutError()
-	case st.abort != nil:
+	case st.abort != nil && st.abort.Kind == KindHostAbort:
 		return st.abort
 	case flags&flagOOM != 0:
 		return &Error{Kind: KindMemory, Message: fmt.Sprintf("memory limit of %d bytes exceeded", st.limits.Memory)}
+	case st.abort != nil:
+		return st.abort
 	case flags&flagTimedOut != 0 || st.jsTime() > st.limits.Timeout:
 		return st.timeoutError()
 	}

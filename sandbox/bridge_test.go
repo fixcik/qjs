@@ -270,14 +270,14 @@ func TestBridgeLimitIsNotCaught(t *testing.T) {
 // Причина обрыва сохраняется, даже если одновременно сработал предел
 // памяти или истёк срок.
 func TestHostAbortCauseSurvivesOtherLimits(t *testing.T) {
-	big := errors.New(strings.Repeat("x", 200<<10))
+	big := errors.New(strings.Repeat("x", 300<<10))
 	_, err := run(t, sandbox.Request{
 		Source: `tools.x()`,
 		Tools:  []string{"x"},
 		Host: sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 			return nil, sandbox.Abort(big)
 		}),
-		Limits: sandbox.Limits{Memory: 70 << 10},
+		Limits: sandbox.Limits{Memory: sandbox.MinMemory},
 	})
 	wantKind(t, err, sandbox.KindHostAbort)
 	if !errors.Is(err, big) {

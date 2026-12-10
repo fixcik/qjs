@@ -14,10 +14,12 @@
  #define JS_SHORT_BIG_INT_MIN INT32_MIN
  #define JS_SHORT_BIG_INT_MAX INT32_MAX
  
-@@ -1681,15 +1687,34 @@
+@@ -1679,7 +1685,18 @@
+ char *js_strdup(JSContext *ctx, const char *str)
+ {
      return js_strndup(ctx, str, strlen(str));
- }
- 
++}
++
 +#ifdef SANDBOX_SIZE_CHECKS
 +/* Размер массива из n элементов по elem байт. При переполнении size_t
 + * (в wasm32 он 32-битный) — SIZE_MAX: такой запрос аллокатор отвергает как
@@ -26,12 +28,12 @@
 +static inline size_t sandbox_array_bytes(uint64_t n, size_t elem)
 +{
 +    return n > SIZE_MAX / elem ? SIZE_MAX : (size_t)(n * elem);
-+}
+ }
 +#endif
-+
+ 
  static no_inline int js_realloc_array(JSContext *ctx, void **parray,
                                        int elem_size, int *psize, int req_size)
- {
+@@ -1687,9 +1704,17 @@
      int new_size;
      size_t slack;
      void *new_array;
@@ -49,7 +51,20 @@
      if (!new_array)
          return -1;
      new_size += slack / elem_size;
-@@ -2582,7 +2607,7 @@
+@@ -2348,6 +2373,12 @@
+     ctx->class_proto = js_malloc_rt(rt, sizeof(ctx->class_proto[0]) *
+                                     rt->class_count);
+     if (!ctx->class_proto) {
++#ifdef SANDBOX_SIZE_CHECKS
++        /* Контекст уже в списке сборщика: без снятия список ссылается на
++         * освобождённую память, и сборка при освобождении рантайма
++         * зацикливается. */
++        remove_gc_object(&ctx->header);
++#endif
+         js_free_rt(rt, ctx);
+         return NULL;
+     }
+@@ -2582,7 +2613,7 @@
  
  static void update_stack_limit(JSRuntime *rt)
  {
@@ -58,7 +73,7 @@
      rt->stack_limit = 0; /* no limit */
  #else
      if (rt->stack_size == 0) {
-@@ -3797,6 +3822,24 @@
+@@ -3797,6 +3828,24 @@
     if string_buffer_init() or another string_buffer function returns an error.
     If the error_status is set, string_buffer_end() returns JS_EXCEPTION.
   */
@@ -83,7 +98,7 @@
  static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size,
                                 int is_wide)
  {
-@@ -3905,8 +3948,25 @@
+@@ -3905,8 +3954,25 @@
  }
  
  /* 0 <= c <= 0xff */
@@ -109,7 +124,7 @@
      if (unlikely(s->len >= s->size)) {
          if (string_buffer_realloc(s, s->len + 1, c))
              return -1;
-@@ -3922,6 +3982,7 @@
+@@ -3922,6 +3988,7 @@
  /* 0 <= c <= 0xffff */
  static int string_buffer_putc16(StringBuffer *s, uint32_t c)
  {
@@ -117,7 +132,7 @@
      if (likely(s->len < s->size)) {
          if (s->is_wide_char) {
              str16(s->str)[s->len++] = c;
-@@ -3970,6 +4031,7 @@
+@@ -3970,6 +4037,7 @@
  {
      int i;
  
@@ -125,7 +140,7 @@
      if (s->len + len > s->size) {
          if (string_buffer_realloc(s, s->len + len, 0))
              return -1;
-@@ -3990,6 +4052,7 @@
+@@ -3990,6 +4058,7 @@
  {
      int c = 0, i;
  
@@ -133,7 +148,7 @@
      for (i = 0; i < len; i++) {
          c |= p[i];
      }
-@@ -4761,6 +4824,19 @@
+@@ -4761,6 +4830,19 @@
      } else {
          /* only resize the properties */
          list_del(&sh->header.link);
@@ -153,7 +168,7 @@
          sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
                                get_shape_size(new_hash_size, new_size));
          if (unlikely(!sh_alloc)) {
-@@ -4768,6 +4844,7 @@
+@@ -4768,6 +4850,7 @@
              list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
              return -1;
          }
@@ -161,7 +176,117 @@
          sh = get_shape_from_alloc(sh_alloc, new_hash_size);
          list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
      }
-@@ -7288,6 +7365,7 @@
+@@ -5807,13 +5890,28 @@
+     }
+ }
+ 
++#ifdef SANDBOX_SIZE_CHECKS
++/* Предел шагов обхода списков сборщика (sandbox.c): объектов не больше,
++ * чем выделений в учтённой памяти. Испорченный список зациклил бы обход
++ * навсегда, а освобождение рантайма не ограничено ни сроком, ни отменой;
++ * лучше ловушка wasm, которую хост увидит. */
++extern size_t sandbox_gc_walk_limit(void);
++#define SANDBOX_GC_WALK(n, max) do { if (++(n) > (max)) __builtin_trap(); } while (0)
++#else
++#define SANDBOX_GC_WALK(n, max) ((void)(n), (void)(max))
++static inline size_t sandbox_gc_walk_limit(void) { return 0; }
++#endif
++
+ static void free_zero_refcount(JSRuntime *rt)
+ {
+     struct list_head *el;
+     JSGCObjectHeader *p;
+ 
++    size_t walk = 0, walk_max = sandbox_gc_walk_limit();
++
+     rt->gc_phase = JS_GC_PHASE_DECREF;
+     for(;;) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         el = rt->gc_zero_ref_count_list.next;
+         if (el == &rt->gc_zero_ref_count_list)
+             break;
+@@ -6057,12 +6155,15 @@
+     struct list_head *el, *el1;
+     JSGCObjectHeader *p;
+ 
++    size_t walk = 0, walk_max = sandbox_gc_walk_limit();
++
+     init_list_head(&rt->tmp_obj_list);
+ 
+     /* decrement the refcount of all the children of all the GC
+        objects and move the GC objects with zero refcount to
+        tmp_obj_list */
+     list_for_each_safe(el, el1, &rt->gc_obj_list) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         p = list_entry(el, JSGCObjectHeader, link);
+         assert(p->mark == 0);
+         mark_children(rt, p, gc_decref_child);
+@@ -6096,8 +6197,11 @@
+     struct list_head *el;
+     JSGCObjectHeader *p;
+ 
++    size_t walk = 0, walk_max = sandbox_gc_walk_limit();
++
+     /* keep the objects with a refcount > 0 and their children. */
+     list_for_each(el, &rt->gc_obj_list) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         p = list_entry(el, JSGCObjectHeader, link);
+         assert(p->ref_count > 0);
+         p->mark = 0; /* reset the mark for the next GC call */
+@@ -6106,6 +6210,7 @@
+ 
+     /* restore the refcount of the objects to be deleted. */
+     list_for_each(el, &rt->tmp_obj_list) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         p = list_entry(el, JSGCObjectHeader, link);
+         mark_children(rt, p, gc_scan_incref_child2);
+     }
+@@ -6118,10 +6223,13 @@
+ #ifdef ENABLE_DUMPS // JS_DUMP_GC_FREE
+     bool header_done = false;
+ #endif
++
++    size_t walk = 0, walk_max = sandbox_gc_walk_limit();
+ 
+     rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
+ 
+     for(;;) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         el = rt->tmp_obj_list.next;
+         if (el == &rt->tmp_obj_list)
+             break;
+@@ -6153,6 +6261,7 @@
+     rt->gc_phase = JS_GC_PHASE_NONE;
+ 
+     list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
++        SANDBOX_GC_WALK(walk, walk_max);
+         p = list_entry(el, JSGCObjectHeader, link);
+         assert(p->gc_obj_type == JS_GC_OBJ_TYPE_JS_OBJECT ||
+                p->gc_obj_type == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+@@ -6863,6 +6972,12 @@
+     if (rt->in_build_stack_trace)
+         return;
+     rt->in_build_stack_trace = true;
++#ifdef SANDBOX_SIZE_CHECKS
++    /* error_val часто — текущее исключение без своей ссылки, а отказ
++     * выделения ниже (js_dbuf_init выделяет через js_realloc) бросает
++     * «out of memory» и освобождает его. Держим свою ссылку. */
++    JSValue sandbox_error_ref = js_dup(error_val);
++#endif
+ 
+     // Save exception because conversion to double may fail.
+     saved_exception = JS_GetException(ctx);
+@@ -7037,6 +7152,9 @@
+     }
+ 
+     rt->in_build_stack_trace = false;
++#ifdef SANDBOX_SIZE_CHECKS
++    JS_FreeValue(ctx, sandbox_error_ref);
++#endif
+ }
+ 
+ JSValue JS_NewError(JSContext *ctx)
+@@ -7288,6 +7406,7 @@
      return 0;
  }
  
@@ -169,7 +294,7 @@
  static inline __exception int js_poll_interrupts(JSContext *ctx)
  {
      if (unlikely(--ctx->interrupt_counter <= 0)) {
-@@ -8113,7 +8191,12 @@
+@@ -8113,7 +8232,12 @@
  
      atom_count = num_keys_count + str_keys_count + sym_keys_count + exotic_keys_count;
      /* avoid allocating 0 bytes */
@@ -182,7 +307,7 @@
      if (!tab_atom) {
          js_free_prop_enum(ctx, tab_exotic, exotic_count);
          return -1;
-@@ -8342,6 +8425,12 @@
+@@ -8342,6 +8466,12 @@
      int ret;
      JSValue obj1;
  
@@ -195,7 +320,7 @@
      if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
          return false;
      p = JS_VALUE_GET_OBJ(obj);
-@@ -8483,6 +8572,12 @@
+@@ -8483,6 +8613,12 @@
      JSValue ret;
      uint32_t tag;
  
@@ -208,7 +333,7 @@
      tag = JS_VALUE_GET_TAG(this_obj);
      if (likely(tag == JS_TAG_OBJECT)) {
          if (JS_VALUE_GET_TAG(prop) == JS_TAG_INT) {
-@@ -8535,6 +8630,12 @@
+@@ -8535,6 +8671,12 @@
      JSAtom prop;
      int present;
  
@@ -221,7 +346,7 @@
      if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
                 (uint64_t)idx <= INT32_MAX)) {
          /* fast path for array and typed array access */
-@@ -8565,6 +8666,10 @@
+@@ -8565,6 +8707,10 @@
      JSAtom prop;
      JSValue val;
  
@@ -232,7 +357,7 @@
      if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
                 (uint64_t)idx <= INT32_MAX)) {
          /* fast path for array and typed array access */
-@@ -8882,9 +8987,19 @@
+@@ -8882,9 +9028,19 @@
      uint32_t new_size;
      size_t slack;
      JSValue *new_array_prop;
@@ -252,7 +377,7 @@
      if (!new_array_prop)
          return -1;
      new_size += slack / sizeof(*new_array_prop);
-@@ -9200,6 +9315,13 @@
+@@ -9200,6 +9356,13 @@
  static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                                 JSValue prop, JSValue val, int flags)
  {
@@ -266,20 +391,21 @@
      if (likely(JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
                 JS_VALUE_GET_TAG(prop) == JS_TAG_INT)) {
          JSObject *p;
-@@ -9360,6 +9482,12 @@
+@@ -9359,7 +9522,13 @@
+         /* fast path for fast arrays */
          return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val,
                                     JS_PROP_THROW);
-     }
++    }
 +#ifdef SANDBOX_PROPERTY_POLL
 +    if (js_poll_interrupts(ctx)) {
 +        JS_FreeValue(ctx, val);
 +        return -1;
-+    }
+     }
 +#endif
      prop = JS_NewAtomInt64(ctx, idx);
      if (prop == JS_ATOM_NULL) {
          JS_FreeValue(ctx, val);
-@@ -10268,6 +10396,10 @@
+@@ -10268,6 +10437,10 @@
      JSObject *p;
      int res;
  
@@ -290,7 +416,7 @@
      obj1 = JS_ToObject(ctx, obj);
      if (JS_IsException(obj1))
          return -1;
-@@ -11534,12 +11666,26 @@
+@@ -11534,12 +11707,26 @@
      memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
      for(i = n_bits - 2; i >= 0; i--) {
          r1 = js_bigint_mul(ctx, r, r);
@@ -317,7 +443,7 @@
              if (!r1)
                  return NULL;
              js_free(ctx, r);
-@@ -16240,6 +16386,11 @@
+@@ -16240,6 +16427,11 @@
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
@@ -329,12 +455,10 @@
          return call_func(caller_ctx, func_obj, this_obj, argc,
                           argv, flags);
      }
-@@ -20758,8 +20909,22 @@
- 
-     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
+@@ -20760,6 +20952,20 @@
          JS_ThrowStackOverflow(s->ctx);
-+        return -1;
-+    }
+         return -1;
+     }
 +#ifdef SANDBOX_STRING_POLL
 +    /* Разбор длинного текста иначе не видит срока: опрашиваем на каждой
 +     * лексеме (счётчик прерываний дешёвый). */
@@ -346,13 +470,13 @@
 +     * вернул -1): продолжать разбор значит писать по индексу -1. */
 +    if (s->cur_func && dbuf_error(&s->cur_func->byte_code)) {
 +        JS_ThrowOutOfMemory(s->ctx);
-         return -1;
-     }
++        return -1;
++    }
 +#endif
  
      free_token(s, &s->token);
  
-@@ -22015,6 +22180,13 @@
+@@ -22015,6 +22221,13 @@
      if (s->cur_func) {
          JSFunctionDef *fd = s->cur_func;
          int scope = fd->scope_count;
@@ -366,7 +490,7 @@
          /* XXX: should check for scope overflow */
          if ((fd->scope_count + 1) > fd->scope_size) {
              int new_size;
-@@ -23153,7 +23325,10 @@
+@@ -23153,7 +23366,10 @@
      fd->has_this_binding = true;
      fd->new_target_allowed = true;
  
@@ -378,7 +502,7 @@
      fd->body_scope = fd->scope_level;
      if (has_super) {
          fd->is_derived_class_constructor = true;
-@@ -23231,7 +23406,8 @@
+@@ -23231,7 +23447,8 @@
          class_var_name = JS_DupAtom(ctx, class_var_name);
      }
  
@@ -388,7 +512,7 @@
  
      if (s->token.val == TOK_EXTENDS) {
          class_flags = JS_DEFINE_CLASS_HAS_HERITAGE;
-@@ -23254,7 +23430,8 @@
+@@ -23254,7 +23471,8 @@
          goto fail;
  
      /* this scope contains the private fields */
@@ -398,7 +522,7 @@
  
      emit_op(s, OP_push_const);
      ctor_cpool_offset = fd->byte_code.size;
-@@ -23316,7 +23493,8 @@
+@@ -23316,7 +23534,8 @@
                      goto fail;
                  }
                  // stack is now: fclosure
@@ -408,7 +532,7 @@
                  emit_op(s, OP_scope_get_var);
                  emit_atom(s, JS_ATOM_this);
                  emit_u16(s, 0);
-@@ -26302,7 +26480,8 @@
+@@ -26302,7 +26521,8 @@
      if (js_parse_expect(s, '{'))
          return -1;
      if (s->token.val != '}') {
@@ -418,7 +542,7 @@
          for(;;) {
              if (js_parse_statement_or_decl(s, DECL_MASK_ALL))
                  return -1;
-@@ -26485,7 +26664,8 @@
+@@ -26485,7 +26705,8 @@
      /* create scope for the lexical variables declared in the enumeration
         expressions. XXX: Not completely correct because of weird capturing
         semantics in `for (i of o) a.push(function(){return i})` */
@@ -428,7 +552,7 @@
  
      /* local for_in scope starts here so individual elements
         can be closed in statement. */
-@@ -26807,7 +26987,8 @@
+@@ -26807,7 +27028,8 @@
              if (next_token(s))
                  goto fail;
              /* create a new scope for `let f;if(1) function f(){}` */
@@ -438,7 +562,7 @@
              set_eval_ret_undefined(s);
              if (js_parse_expr_paren(s))
                  goto fail;
-@@ -26943,7 +27124,8 @@
+@@ -26943,7 +27165,8 @@
  
              /* create scope for the lexical variables declared in the initial,
                 test and increment expressions */
@@ -448,7 +572,7 @@
              /* initial expression */
              tok = s->token.val;
              if (tok != ';') {
-@@ -27084,7 +27266,8 @@
+@@ -27084,7 +27307,8 @@
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -458,7 +582,7 @@
              label_break = new_label(s);
              push_break_entry(s->cur_func, &break_entry,
                               label_name, label_break, -1, 1);
-@@ -27209,7 +27392,8 @@
+@@ -27209,7 +27433,8 @@
                  if (next_token(s))
                      goto fail;
  
@@ -468,7 +592,7 @@
                  emit_label(s, label_catch);
  
                  if (s->token.val == '{') {
-@@ -27245,7 +27429,8 @@
+@@ -27245,7 +27470,8 @@
                  /* XXX: should keep the address to nop it out if there is no finally block */
                  emit_goto(s, OP_catch, label_catch2);
  
@@ -478,7 +602,7 @@
                  push_break_entry(s->cur_func, &block_env, JS_ATOM_NULL,
                                   -1, -1, 1);
                  block_env.label_finally = label_finally;
-@@ -27342,7 +27527,8 @@
+@@ -27342,7 +27568,8 @@
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -488,11 +612,48 @@
              with_idx = define_var(s, s->cur_func, JS_ATOM__with_,
                                    JS_VAR_DEF_WITH);
              if (with_idx < 0)
-@@ -33583,6 +33769,15 @@
-     int stack_size, scope, idx;
+@@ -31854,6 +32081,12 @@
+     line_num = 0; /* avoid warning */
+     col_num = 0;
+     for (pos = 0; pos < bc_len; pos = pos_next) {
++#ifdef SANDBOX_SIZE_CHECKS
++        /* Выходной буфер не вырос: дальше позиции меток считались бы от
++         * усечённого буфера. Исключение уже брошено js_realloc. */
++        if (dbuf_error(&bc_out))
++            goto fail;
++#endif
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+         pos_next = pos + len;
+@@ -32471,6 +32704,13 @@
+ 
+     for (pos = 0; pos < bc_len; pos = pos_next) {
+         int val;
++#ifdef SANDBOX_SIZE_CHECKS
++        /* Поправки меток ниже пишут в bc_out.buf по смещениям, посчитанным
++         * от его размера: после отказа выделения буфер усечён (или ещё
++         * NULL), и запись ушла бы за его пределы. */
++        if (dbuf_error(&bc_out))
++            goto fail;
++#endif
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+         pos_next = pos + len;
+@@ -33184,6 +33424,10 @@
+         }
+     }
+ 
++#ifdef SANDBOX_SIZE_CHECKS
++    if (dbuf_error(&bc_out))
++        goto fail;
++#endif
+     /* check that there were no missing labels */
+     for(i = 0; i < s->label_count; i++) {
+         assert(label_slots[i].first_reloc == NULL);
+@@ -33584,6 +33828,15 @@
      int function_size, byte_code_offset, cpool_offset;
      int closure_var_offset, vardefs_offset;
-+
+ 
 +#ifdef SANDBOX_SIZE_CHECKS
 +    /* Байткод разбора недописан после отказа выделения: resolve_variables
 +     * и resolve_labels читали бы обрезанные инструкции и метки -1. */
@@ -501,10 +662,11 @@
 +        goto fail;
 +    }
 +#endif
- 
++
      /* recompute scope linkage */
      for (scope = 0; scope < fd->scope_count; scope++) {
-@@ -33636,6 +33831,13 @@
+         fd->scopes[scope].first = -1;
+@@ -33636,6 +33889,13 @@
          if (JS_IsException(func_obj))
              goto fail;
          /* save it in the constant pool */
@@ -518,7 +680,7 @@
          assert(cpool_idx >= 0);
          fd->cpool[cpool_idx] = func_obj;
      }
-@@ -34379,7 +34581,8 @@
+@@ -34379,7 +34639,8 @@
      /* in generators, yield expression is forbidden during the parsing
         of the arguments */
      fd->in_function_body = true;
@@ -528,7 +690,7 @@
      fd->body_scope = fd->scope_level;
  
      if (s->token.val == TOK_ARROW) {
-@@ -34763,7 +34966,8 @@
+@@ -34763,7 +35024,8 @@
      s->is_module = (m != NULL);
      s->allow_html_comments = !s->is_module;
  
@@ -538,7 +700,7 @@
      fd->body_scope = fd->scope_level;
  
      err = js_parse_program(s);
-@@ -43301,7 +43505,8 @@
+@@ -43301,7 +43563,8 @@
      return -1;
  }
  
@@ -548,7 +710,7 @@
  {
      /* assuming 0 <= from <= p1->len */
      int c, i, j, len1 = p1->len, len2 = p2->len;
-@@ -43311,6 +43516,8 @@
+@@ -43311,6 +43574,8 @@
          j = string_indexof_char(p1, c, i);
          if (j < 0 || j + len2 > len1)
              break;
@@ -557,7 +719,7 @@
          if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
              return j;
      }
-@@ -43451,6 +43658,8 @@
+@@ -43451,6 +43716,8 @@
      ret = -1;
      if (len >= v_len && inc * (stop - start) >= 0) {
          for (i = start;; i += inc) {
@@ -566,7 +728,7 @@
              if (!string_cmp(p, p1, i, 0, v_len)) {
                  ret = i;
                  break;
-@@ -43517,6 +43726,8 @@
+@@ -43517,6 +43784,8 @@
      }
      if (start >= 0 && start <= stop) {
          for (i = start;; i++) {
@@ -575,7 +737,7 @@
              if (!string_cmp(p, p1, i, 0, v_len)) {
                  ret = 1;
                  break;
-@@ -43786,8 +43997,12 @@
+@@ -43786,8 +44055,12 @@
              else
                  pos = endOfLastMatch + 1;
          } else {
@@ -589,7 +751,7 @@
          if (pos < 0) {
              if (is_first) {
                  string_buffer_free(b);
-@@ -43897,7 +44112,9 @@
+@@ -43897,7 +44170,9 @@
      }
      q = p;
      for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
@@ -600,7 +762,7 @@
          if (e < 0)
              break;
          T = js_sub_string(ctx, sp, p, e);
-@@ -44120,7 +44337,8 @@
+@@ -44120,7 +44395,8 @@
          string_buffer_fill(b, string_get(p, 0), n);
      } else {
          while (n-- > 0) {
@@ -610,7 +772,7 @@
          }
      }
      JS_FreeValue(ctx, str);
-@@ -44406,7 +44624,12 @@
+@@ -44406,7 +44682,12 @@
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
                                  ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
      js_free(ctx, buf);
@@ -623,7 +785,7 @@
          return JS_EXCEPTION;
      val = JS_NewUTF32String(ctx, out_buf, out_len);
      js_free(ctx, out_buf);
-@@ -45279,6 +45502,14 @@
+@@ -45279,6 +45560,14 @@
                                    sizeof(error_msg), str, len, re_flags, ctx);
      JS_FreeCString(ctx, str);
      if (!re_bytecode_buf) {
@@ -638,7 +800,7 @@
          JS_ThrowSyntaxError(ctx, "%s", error_msg);
          return JS_EXCEPTION;
      }
-@@ -48314,7 +48545,11 @@
+@@ -48314,7 +48603,11 @@
      if (js_get_length32(ctx, &len, prop_array))
          goto fail;
      if (len > 0) {
@@ -650,7 +812,7 @@
          if (!tab)
              goto fail;
      }
-@@ -51794,6 +52029,11 @@
+@@ -51794,6 +52087,11 @@
  
      p = JS_VALUE_GET_STRING(str);
      for (k = 0; k < p->len;) {
@@ -662,7 +824,7 @@
          c = string_get(p, k);
          if (c == '%') {
              c = hex_decode(ctx, p, k);
-@@ -51905,6 +52145,11 @@
+@@ -51905,6 +52203,11 @@
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
      for (k = 0; k < p->len;) {
@@ -674,7 +836,7 @@
          c = string_get(p, k);
          k++;
          if (isURIUnescaped(c, isComponent)) {
-@@ -51969,6 +52214,11 @@
+@@ -51969,6 +52272,11 @@
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
      for (i = 0, len = p->len; i < len; i++) {
@@ -686,7 +848,7 @@
          c = string_get(p, i);
          if (isUnescaped(c)) {
              string_buffer_putc16(b, c);
-@@ -51995,6 +52245,11 @@
+@@ -51995,6 +52303,11 @@
      string_buffer_init(ctx, b, 0);
      p = JS_VALUE_GET_STRING(str);
      for (i = 0, len = p->len; i < len; i++) {
@@ -698,7 +860,7 @@
          c = string_get(p, i);
          if (c == '%') {
              if (i + 6 <= len
-@@ -53305,6 +53560,47 @@
+@@ -53305,6 +53618,47 @@
      return js_thisBigIntValue(ctx, this_val);
  }
  
@@ -746,7 +908,7 @@
  static JSValue js_bigint_asUintN(JSContext *ctx,
                                    JSValueConst this_val,
                                    int argc, JSValueConst *argv, int asIntN)
-@@ -53320,6 +53616,10 @@
+@@ -53320,6 +53674,10 @@
      if (bits == 0) {
          JS_FreeValue(ctx, a);
          res = __JS_NewShortBigInt(ctx, 0);
@@ -757,7 +919,7 @@
      } else if (JS_VALUE_GET_TAG(a) == JS_TAG_SHORT_BIG_INT) {
          /* fast case */
          if (bits >= JS_SHORT_BIG_INT_BITS) {
-@@ -54088,6 +54388,11 @@
+@@ -54088,6 +54446,11 @@
          return js_array_buffer_constructor2(ctx, JS_UNDEFINED, 0, pmax_len,
                                              JS_CLASS_ARRAY_BUFFER);
      }
@@ -769,7 +931,7 @@
      bs = abuf->data;
      old_len = abuf->byte_length;
      /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
-@@ -54103,6 +54408,21 @@
+@@ -54103,6 +54466,21 @@
      abuf->data = NULL;
      abuf->byte_length = 0;
      abuf->detached = true;
@@ -791,7 +953,7 @@
      return js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
                                          JS_CLASS_ARRAY_BUFFER,
                                          bs, abuf->free_func,
-@@ -55723,8 +56043,31 @@
+@@ -55723,7 +56101,30 @@
      JSValueConst cmp;
      JSValue (*getfun)(JSContext *ctx, const void *a);
      int elt_size;
@@ -800,7 +962,7 @@
 +    uint32_t sandbox_calls;
 +#endif
  };
- 
++
 +#ifdef SANDBOX_STRING_POLL
 +/* Сортировка без функции сравнения целиком на C и при 5·10^7 элементов
 + * идёт секунды. Сравнение опрашивает срок; после прерывания все элементы
@@ -819,11 +981,10 @@
 +    return psc->sandbox_cmp(a, b, opaque);
 +}
 +#endif
-+
+ 
  static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
      struct TA_sort_context *psc = opaque;
-     JSContext *ctx = psc->ctx;
-@@ -55857,7 +56200,11 @@
+@@ -55857,7 +56258,11 @@
              size_t i, j;
  
              /* XXX: a stable sort would use less memory */
@@ -835,7 +996,7 @@
              if (!array_idx)
                  return JS_EXCEPTION;
              for(i = 0; i < len; i++)
-@@ -55912,6 +56259,11 @@
+@@ -55912,6 +56317,11 @@
          done:
              js_free(ctx, array_idx);
          } else {

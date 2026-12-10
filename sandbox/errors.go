@@ -91,7 +91,11 @@ type Error struct {
 	Message string
 	// Stack — стек вызовов JS, если он есть у исключения.
 	Stack string
-	cause error
+	// Trapped — исход определён по флагам после ловушки wasm, а не по
+	// штатному возврату движка: в C остался недосмотренный путь отказа.
+	// Экземпляр уже закрыт; хосту стоит считать такие исходы отдельно.
+	Trapped bool
+	cause   error
 }
 
 func (e *Error) Error() string {
