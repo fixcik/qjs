@@ -334,8 +334,8 @@ stack overflow` и классифицируется как `script` (тест `T
 | `take(dst)` | хост копирует подготовленный ответ `call` в буфер гостя длины `out_len` |
 | `output(kind, ptr, len)` | выдача хосту: 0 — JSON результата, 1 — текст ошибки, 2 — стек, 3 — строка лога |
 
-Коды `call`: 0 — успех (ответ — JSON), 1 — ошибка тула (ответ — JSON `{"message", "code"}`, гость
-бросает `Error` с этими полями; сообщение собирается без буфера на 256 байт `JS_ThrowPlainError`), 2 —
+Коды `call`: 0 — успех (ответ — JSON), 1 — ошибка тула (ответ — JSON `{"message", "code", "fields"?}`,
+гость бросает `Error` с этими полями, все перечисляемые; сообщение собирается без буфера на 256 байт `JS_ThrowPlainError`), 2 —
 обрыв: превышен предел моста или хост вернул не `*ToolError`. При обрыве ответа нет, гость ничего не
 выделяет: ставит флаг `aborted` и бросает неперехватываемую ошибку. Текст причины хранит Go, поэтому
 отказ по памяти или сроку в этот момент причину не теряет (`TestHostAbortCauseSurvivesOtherLimits` —
@@ -382,9 +382,12 @@ stack overflow` и классифицируется как `script` (тест `T
   вызывающего `Run`. Ответ разбирается `JSON.parse`; невалидный JSON — исключение JS.
 - Три исхода `Host.Call`:
   1. результат — JSON, скрипт получает разобранное значение;
-  2. `*sandbox.ToolError{Code, Message}` — перехватываемое `Error` с полями `message` и `code`; тексты
-     обрезаются до 16 КиБ по границе UTF-8 (`TestHostErrorBecomesCatchableException`,
-     `TestToolErrorIsTrimmedToUTF8Boundary`);
+  2. `*sandbox.ToolError{Code, Message, Fields}` — перехватываемое `Error` с полями `message` и `code`, затем
+     строковыми полями из `Fields` в порядке ключей. Все они перечисляемые, поэтому `JSON.stringify(e)` даёт
+     `{"message":…,"code":…,<поля>}`; `e.message`, `e.code`, `String(e)` прежние. Ключи `message`, `code`,
+     `name`, `stack`, `__proto__`, `constructor` в `Fields` пропускаются: поле не подменяет стандартные
+     свойства. Тексты и значения полей обрезаются до 16 КиБ по границе UTF-8
+     (`TestHostErrorBecomesCatchableException`, `TestToolErrorIsTrimmedToUTF8Boundary`, `toolerror_fields_test.go`);
   3. любая другая ошибка, включая `ctx.Err()`, — обрыв: скрипт его перехватить не может, исполнение
      прерывается, `Run` возвращает `*Error` с `KindHostAbort`, исходная ошибка доступна через `errors.Is`
      (`TestPlainHostErrorIsAbort`, `TestHostAbortCannotBeCaught`). `sandbox.Abort(err)` — та же семантика

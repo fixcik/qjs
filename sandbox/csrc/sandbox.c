@@ -293,9 +293,54 @@ static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
-/* Ошибка тула приходит JSON-объектом {"message", "code"}. JS_ThrowPlainError
- * форматирует текст в буфер на 256 байт и обрезает длинные сообщения, поэтому
- * Error собираем сами и переносим поля как есть. */
+/* Ключи, которые дополнительное поле ошибки тула не задаёт: иначе оно
+ * подменило бы стандартные свойства Error. Сравнение с длиной: ключ из JSON
+ * может содержать нулевой байт. */
+static int reserved_error_key(const char *key, size_t len)
+{
+    static const char *const reserved[] = {"message", "code", "name", "stack", "__proto__", "constructor"};
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        if (strlen(reserved[i]) == len && memcmp(reserved[i], key, len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Переносит собственные свойства fields в err перечисляемыми, в порядке
+ * ключей, пропуская зарезервированные. Не объект — полей нет. */
+static int define_extra_fields(JSContext *ctx, JSValueConst err, JSValueConst fields)
+{
+    if (!JS_IsObject(fields))
+        return 0;
+    JSPropertyEnum *tab;
+    uint32_t n;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &n, fields, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+        return -1;
+    int ret = 0;
+    for (uint32_t i = 0; i < n && ret == 0; i++) {
+        size_t klen;
+        const char *key = JS_AtomToCStringLen(ctx, &klen, tab[i].atom);
+        if (!key) {
+            ret = -1;
+            break;
+        }
+        int skip = reserved_error_key(key, klen);
+        JS_FreeCString(ctx, key);
+        if (skip)
+            continue;
+        JSValue v = JS_GetProperty(ctx, fields, tab[i].atom);
+        if (JS_IsException(v) || JS_DefinePropertyValue(ctx, err, tab[i].atom, v, JS_PROP_C_W_E) < 0)
+            ret = -1;
+    }
+    JS_FreePropertyEnum(ctx, tab, n);
+    return ret;
+}
+
+/* Ошибка тула приходит JSON-объектом {"message", "code", "fields"?}.
+ * JS_ThrowPlainError форматирует текст в буфер на 256 байт и обрезает длинные
+ * сообщения, поэтому Error собираем сами и переносим поля как есть. Все поля
+ * перечисляемые, чтобы JSON.stringify(e) их показал: message, code, затем
+ * fields. */
 static JSValue throw_tool_error(JSContext *ctx, const char *json, size_t len)
 {
     JSValue obj = JS_ParseJSON(ctx, json, len, "<tool error>");
@@ -309,15 +354,22 @@ static JSValue throw_tool_error(JSContext *ctx, const char *json, size_t len)
     static const char *const fields[] = {"message", "code"};
     for (int i = 0; i < 2; i++) {
         JSValue v = JS_GetPropertyStr(ctx, obj, fields[i]);
-        if (JS_IsException(v) ||
-            JS_DefinePropertyValueStr(ctx, err, fields[i], v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
-            JS_FreeValue(ctx, obj);
-            JS_FreeValue(ctx, err);
-            return JS_EXCEPTION;
-        }
+        if (JS_IsException(v) || JS_DefinePropertyValueStr(ctx, err, fields[i], v, JS_PROP_C_W_E) < 0)
+            goto fail;
     }
+    JSValue extra = JS_GetPropertyStr(ctx, obj, "fields");
+    if (JS_IsException(extra))
+        goto fail;
+    int rc = define_extra_fields(ctx, err, extra);
+    JS_FreeValue(ctx, extra);
+    if (rc < 0)
+        goto fail;
     JS_FreeValue(ctx, obj);
     return JS_Throw(ctx, err);
+fail:
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, err);
+    return JS_EXCEPTION;
 }
 
 /* Мост к тулам хоста: tools.<имя>(args) -> JSON.parse(host.call(имя, JSON.stringify(args))). */

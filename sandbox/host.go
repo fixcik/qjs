@@ -211,10 +211,19 @@ func (st *runState) hostError(err error) (code int32, payload []byte) {
 }
 
 func (st *runState) toolError(te *ToolError) (int32, []byte) {
+	var fields map[string]string
+	if len(te.Fields) > 0 {
+		fields = make(map[string]string, len(te.Fields))
+		for k, v := range te.Fields {
+			fields[k] = clip([]byte(v))
+		}
+	}
+	// json.Marshal пишет ключи fields по порядку: в нём их и получит скрипт.
 	payload, _ := json.Marshal(struct {
-		Message string `json:"message"`
-		Code    string `json:"code"`
-	}{clip([]byte(te.Message)), clip([]byte(te.Code))})
+		Message string            `json:"message"`
+		Code    string            `json:"code"`
+		Fields  map[string]string `json:"fields,omitempty"`
+	}{clip([]byte(te.Message)), clip([]byte(te.Code)), fields})
 	return bridgeHostError, payload
 }
 

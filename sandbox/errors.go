@@ -38,11 +38,16 @@ const (
 var ErrScriptTimeout = errors.New("sandbox: JS execution time limit exceeded")
 
 // ToolError — ошибка тула, которую скрипт видит как перехватываемое
-// исключение: Error с полями message и code. Любая другая ошибка Host.Call
-// (в том числе ctx.Err()) — обрыв: скрипт её перехватить не может.
+// исключение: Error с перечисляемыми свойствами message, code и Fields.
+// Любая другая ошибка Host.Call (в том числе ctx.Err()) — обрыв: скрипт её
+// перехватить не может.
 type ToolError struct {
 	Code    string
 	Message string
+	// Fields — дополнительные строковые свойства исключения, в порядке
+	// ключей. Ключи message, code, name, stack, __proto__ и constructor
+	// движок пропускает: поле не подменяет стандартные свойства Error.
+	Fields map[string]string
 }
 
 func (e *ToolError) Error() string {
