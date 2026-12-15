@@ -147,3 +147,34 @@ func TestToolErrorSkipsFieldsOverBudget(t *testing.T) {
 		t.Fatalf("fields over the 32 KiB budget must be skipped in key order: %s", got)
 	}
 }
+
+func TestToolErrorBudgetBoundaryIsExact(t *testing.T) {
+	src := `try { tools.x() } catch (e) { Object.keys(e).slice(2) }`
+	// Ключ 1 байт + значение 16383 байт: два поля ровно в 32768 байт бюджета,
+	// пустому c с ключом в 1 байт места уже нет.
+	got := runToolError(t, &sandbox.ToolError{Code: "c", Message: "m", Fields: map[string]string{
+		"a": strings.Repeat("v", 16383), "b": strings.Repeat("v", 16383), "c": "",
+	}}, src)
+	if got != `["a","b"]` {
+		t.Fatalf("fields filling the budget exactly must fit and leave no room: %s", got)
+	}
+	// a длиннее на байт: b не влезает, c ещё влезает.
+	got = runToolError(t, &sandbox.ToolError{Code: "c", Message: "m", Fields: map[string]string{
+		"a": strings.Repeat("v", 16384), "b": strings.Repeat("v", 16383), "c": "",
+	}}, src)
+	if got != `["a","c"]` {
+		t.Fatalf("one byte over the budget must skip b: %s", got)
+	}
+}
+
+func TestToolErrorNonIdentifierKeysDoNotUseTheLimit(t *testing.T) {
+	fields := map[string]string{"user_text": "wrong project"}
+	for i := range 16 {
+		fields[fmt.Sprint(i)] = "x"
+	}
+	got := runToolError(t, &sandbox.ToolError{Code: "c", Message: "m", Fields: fields},
+		`try { tools.x() } catch (e) { Object.keys(e).slice(2) }`)
+	if got != `["user_text"]` {
+		t.Fatalf("index-like keys must not push user_text out of the 16-field limit: %s", got)
+	}
+}

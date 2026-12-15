@@ -229,13 +229,15 @@ func (st *runState) toolError(te *ToolError) (int32, []byte) {
 }
 
 // boundedFields отбирает поля в порядке ключей: не больше maxToolErrorFields,
-// ключ длиннее maxFieldKey пропускается, значение режется clip, поле сверх
-// бюджета maxFieldsBytes пропускается, а следующее меньшее ещё может войти.
-// Форму ключа проверяет гость: ему видна цепочка прототипов Error.
+// ключ не идентификатор или длиннее maxFieldKey пропускается до подсчёта,
+// значение режется clip, поле сверх бюджета maxFieldsBytes пропускается, а
+// следующее меньшее ещё может войти. Форму ключа гость проверяет ещё раз и
+// вдобавок пропускает ключи из цепочки прототипов Error: её видит только он,
+// поэтому такие ключи лимит и бюджет расходуют.
 func boundedFields(in map[string]string) map[string]string {
 	keys := make([]string, 0, len(in))
 	for k := range in {
-		if len(k) <= maxFieldKey {
+		if len(k) <= maxFieldKey && identifierKey(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -257,6 +259,22 @@ func boundedFields(in map[string]string) map[string]string {
 		budget -= len(k) + len(v)
 	}
 	return out
+}
+
+// identifierKey — ключ вида [A-Za-z_][A-Za-z0-9_]*, то же правило, что
+// identifier_key в csrc/sandbox.c.
+func identifierKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		alpha := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_'
+		if !alpha && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func (st *runState) abortWith(msg string) (int32, []byte) {

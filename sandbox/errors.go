@@ -47,6 +47,8 @@ type ToolError struct {
 	// Fields — дополнительные строковые свойства исключения, в порядке
 	// ключей. Ключи message, code, name, stack, __proto__ и constructor
 	// движок пропускает: поле не подменяет стандартные свойства Error.
+	// Вид ключа, ключи из цепочки прототипов и пределы полей —
+	// docs/sandbox-spec.md, «Мост».
 	Fields map[string]string
 }
 
