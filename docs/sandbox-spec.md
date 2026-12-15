@@ -384,10 +384,16 @@ stack overflow` и классифицируется как `script` (тест `T
   1. результат — JSON, скрипт получает разобранное значение;
   2. `*sandbox.ToolError{Code, Message, Fields}` — перехватываемое `Error` с полями `message` и `code`, затем
      строковыми полями из `Fields` в порядке ключей. Все они перечисляемые, поэтому `JSON.stringify(e)` даёт
-     `{"message":…,"code":…,<поля>}`; `e.message`, `e.code`, `String(e)` прежние. Ключи `message`, `code`,
-     `name`, `stack`, `__proto__`, `constructor` в `Fields` пропускаются: поле не подменяет стандартные
-     свойства. Тексты и значения полей обрезаются до 16 КиБ по границе UTF-8
-     (`TestHostErrorBecomesCatchableException`, `TestToolErrorIsTrimmedToUTF8Boundary`, `toolerror_fields_test.go`);
+     `{"message":…,"code":…,<поля>}`; `e.message`, `e.code`, `String(e)` прежние. Тексты и значения полей
+     обрезаются до 16 КиБ по границе UTF-8 (`TestHostErrorBecomesCatchableException`,
+     `TestToolErrorIsTrimmedToUTF8Boundary`, `toolerror_fields_test.go`). Пределы `Fields` держат ответ того
+     же порядка, что `message` и `code`, сколько бы полей ни вернул хост. Go перебирает ключи по байтам и
+     пропускает (не режет) ключ длиннее 64 байт и поле, которому не хватает бюджета 32 КиБ на ключи и
+     обрезанные значения; следующее меньшее поле ещё может войти; берёт не больше 16 полей. Гость
+     пропускает ключ, если он не идентификатор ASCII `[A-Za-z_][A-Za-z0-9_]*` (так отсекаются ключи-индексы,
+     которые QuickJS перечисляет первыми, и пустой ключ), зарезервирован (`message`, `code`, `name`,
+     `stack`, `__proto__`, `constructor`) или уже есть у `Error` с цепочкой прототипов (`toString`,
+     `valueOf`, `hasOwnProperty` …): поле не подменяет стандартные свойства и методы;
   3. любая другая ошибка, включая `ctx.Err()`, — обрыв: скрипт его перехватить не может, исполнение
      прерывается, `Run` возвращает `*Error` с `KindHostAbort`, исходная ошибка доступна через `errors.Is`
      (`TestPlainHostErrorIsAbort`, `TestHostAbortCannotBeCaught`). `sandbox.Abort(err)` — та же семантика

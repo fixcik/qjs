@@ -306,8 +306,40 @@ static int reserved_error_key(const char *key, size_t len)
     return 0;
 }
 
+/* Ключ поля — идентификатор ASCII [A-Za-z_][A-Za-z0-9_]*. Так отсекаются
+ * ключи-индексы (QuickJS перечисляет их раньше прочих и ломает порядок),
+ * пустой ключ и прочие, которые скрипт не прочтёт через точку. */
+static int identifier_key(const char *key, size_t len)
+{
+    if (len == 0)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = key[i];
+        int alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        if (!alpha && (i == 0 || c < '0' || c > '9'))
+            return 0;
+    }
+    return 1;
+}
+
+/* 1 — поле пропускается: ключ не идентификатор, зарезервирован или уже есть
+ * у err вместе с цепочкой прототипов (toString, valueOf и прочие методы
+ * Error.prototype и Object.prototype), иначе поле затенило бы их. -1 — исключение. */
+static int skip_field_key(JSContext *ctx, JSValueConst err, JSAtom atom)
+{
+    size_t klen;
+    const char *key = JS_AtomToCStringLen(ctx, &klen, atom);
+    if (!key)
+        return -1;
+    int skip = !identifier_key(key, klen) || reserved_error_key(key, klen);
+    JS_FreeCString(ctx, key);
+    if (skip)
+        return 1;
+    return JS_HasProperty(ctx, err, atom);
+}
+
 /* Переносит собственные свойства fields в err перечисляемыми, в порядке
- * ключей, пропуская зарезервированные. Не объект — полей нет. */
+ * ключей, пропуская ключи по skip_field_key. Не объект — полей нет. */
 static int define_extra_fields(JSContext *ctx, JSValueConst err, JSValueConst fields)
 {
     if (!JS_IsObject(fields))
@@ -318,14 +350,11 @@ static int define_extra_fields(JSContext *ctx, JSValueConst err, JSValueConst fi
         return -1;
     int ret = 0;
     for (uint32_t i = 0; i < n && ret == 0; i++) {
-        size_t klen;
-        const char *key = JS_AtomToCStringLen(ctx, &klen, tab[i].atom);
-        if (!key) {
+        int skip = skip_field_key(ctx, err, tab[i].atom);
+        if (skip < 0) {
             ret = -1;
             break;
         }
-        int skip = reserved_error_key(key, klen);
-        JS_FreeCString(ctx, key);
         if (skip)
             continue;
         JSValue v = JS_GetProperty(ctx, fields, tab[i].atom);

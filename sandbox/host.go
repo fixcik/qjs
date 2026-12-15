@@ -34,6 +34,14 @@ const (
 // maxErrorText — предел текста ошибки и стека, которые попадают в Error.
 const maxErrorText = 16 << 10
 
+// Пределы ToolError.Fields: ответ ошибки тула остаётся того же порядка, что
+// message и code, сколько бы полей ни вернул хост.
+const (
+	maxToolErrorFields = 16
+	maxFieldKey        = 64
+	maxFieldsBytes     = 2 * maxErrorText // ключи и обрезанные значения вместе
+)
+
 type stateKey struct{}
 
 // runState — состояние одного запуска; host-функции находят его в контексте
@@ -211,20 +219,44 @@ func (st *runState) hostError(err error) (code int32, payload []byte) {
 }
 
 func (st *runState) toolError(te *ToolError) (int32, []byte) {
-	var fields map[string]string
-	if len(te.Fields) > 0 {
-		fields = make(map[string]string, len(te.Fields))
-		for k, v := range te.Fields {
-			fields[k] = clip([]byte(v))
-		}
-	}
 	// json.Marshal пишет ключи fields по порядку: в нём их и получит скрипт.
 	payload, _ := json.Marshal(struct {
 		Message string            `json:"message"`
 		Code    string            `json:"code"`
 		Fields  map[string]string `json:"fields,omitempty"`
-	}{clip([]byte(te.Message)), clip([]byte(te.Code)), fields})
+	}{clip([]byte(te.Message)), clip([]byte(te.Code)), boundedFields(te.Fields)})
 	return bridgeHostError, payload
+}
+
+// boundedFields отбирает поля в порядке ключей: не больше maxToolErrorFields,
+// ключ длиннее maxFieldKey пропускается, значение режется clip, поле сверх
+// бюджета maxFieldsBytes пропускается, а следующее меньшее ещё может войти.
+// Форму ключа проверяет гость: ему видна цепочка прототипов Error.
+func boundedFields(in map[string]string) map[string]string {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		if len(k) <= maxFieldKey {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	var out map[string]string
+	budget := maxFieldsBytes
+	for _, k := range keys {
+		if len(out) == maxToolErrorFields {
+			break
+		}
+		v := clip([]byte(in[k]))
+		if len(k)+len(v) > budget {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[k] = v
+		budget -= len(k) + len(v)
+	}
+	return out
 }
 
 func (st *runState) abortWith(msg string) (int32, []byte) {

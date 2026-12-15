@@ -46,7 +46,7 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
 | Хост вернул | Скрипт видит | `Run` |
 |---|---|---|
 | JSON | разобранное значение | — |
-| `*sandbox.ToolError` | перехватываемое `Error` с перечисляемыми `message`, `code` и строковыми полями из `Fields` (тексты до 16 КиБ) | — |
+| `*sandbox.ToolError` | перехватываемое `Error` с перечисляемыми `message`, `code` и строковыми полями из `Fields` (тексты до 16 КиБ; полей до 16, ключ — идентификатор до 64 байт, на поля 32 КиБ, лишнее пропускается) | — |
 | любую другую ошибку, в том числе `ctx.Err()` и `sandbox.Abort(err)` | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, исходная ошибка через `errors.Is` |
 | панику, в том числе в `Error()` возвращённой ошибки | ничего: исполнение обрывается | `*Error` с `KindHostAbort`, причина `*sandbox.HostPanicError` (Go-стек — в поле `Stack`) |
 

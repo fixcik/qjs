@@ -3,6 +3,7 @@ package sandbox_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -55,22 +56,94 @@ func TestToolErrorSkipsReservedFieldKeys(t *testing.T) {
 		Fields: map[string]string{
 			"message": "fake message", "code": "fake_code", "name": "FakeError", "stack": "fake stack",
 			"__proto__": "fake proto", "constructor": "fake ctor", "b": "2", "a": "1",
+			// Префиксы и продолжения зарезервированных ключей — обычные поля.
+			"cod": "3", "n": "4", "messages": "5",
 		},
 	}, `try { tools.x() } catch (e) { [
 		JSON.stringify(e), e.name, e.stack === "fake stack", e.constructor === Error,
 		Object.getPrototypeOf(e) === Error.prototype, Object.getOwnPropertyNames(e).includes("__proto__"),
 	] }`)
-	want := `["{\"message\":\"real message\",\"code\":\"real_code\",\"a\":\"1\",\"b\":\"2\"}","Error",false,true,true,false]`
+	want := `["{\"message\":\"real message\",\"code\":\"real_code\",\"a\":\"1\",\"b\":\"2\",\"cod\":\"3\",\"messages\":\"5\",\"n\":\"4\"}","Error",false,true,true,false]`
 	if got != want {
 		t.Fatalf("reserved field keys:\n got %s\nwant %s", got, want)
 	}
 }
 
 func TestToolErrorFieldIsTrimmedToUTF8Boundary(t *testing.T) {
-	big := strings.Repeat("ж", 50<<10) // 100 КиБ кириллицы
+	// Однобайтовый префикс сдвигает границу 16 КиБ на середину «ж».
+	big := "a" + strings.Repeat("ж", 50<<10) // 100 КиБ кириллицы
 	got := runToolError(t, &sandbox.ToolError{Code: "big", Message: "m", Fields: map[string]string{"user_text": big}},
 		`try { tools.x() } catch (e) { [e.user_text.length, e.user_text.endsWith("ж")] }`)
 	if got != `[8192,true]` {
 		t.Fatalf("field value is not clipped to 16 KiB on a rune boundary: %s", got)
+	}
+}
+
+func TestToolErrorSkipsPrototypeKeys(t *testing.T) {
+	got := runToolError(t, &sandbox.ToolError{
+		Code:    "c",
+		Message: "m",
+		Fields: map[string]string{
+			"toString": "x", "valueOf": "x", "toLocaleString": "x", "hasOwnProperty": "x", "isPrototypeOf": "x",
+			"ok": "1",
+		},
+	}, `try { tools.x() } catch (e) { [String(e), `+"`${e}`"+`, e.hasOwnProperty("ok"), JSON.stringify(e)] }`)
+	want := `["Error: m","Error: m",true,"{\"message\":\"m\",\"code\":\"c\",\"ok\":\"1\"}"]`
+	if got != want {
+		t.Fatalf("prototype keys:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestToolErrorAcceptsOnlyIdentifierKeys(t *testing.T) {
+	got := runToolError(t, &sandbox.ToolError{
+		Code:    "c",
+		Message: "m",
+		Fields: map[string]string{
+			"10": "x", "9": "x", "1": "x", "": "x", "1a": "x", "a-b": "x", "a b": "x", "ключ": "x",
+			"z": "3", "_x": "2", "B": "1",
+		},
+	}, `try { tools.x() } catch (e) { JSON.stringify(e) }`)
+	want := `"{\"message\":\"m\",\"code\":\"c\",\"B\":\"1\",\"_x\":\"2\",\"z\":\"3\"}"`
+	if got != want {
+		t.Fatalf("identifier keys in byte order:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestToolErrorSkipsLongKey(t *testing.T) {
+	got := runToolError(t, &sandbox.ToolError{
+		Code:    "c",
+		Message: "m",
+		Fields: map[string]string{
+			strings.Repeat("k", 10<<20): "v", strings.Repeat("a", 65): "v", strings.Repeat("b", 64): "v",
+		},
+	}, `try { tools.x() } catch (e) { Object.keys(e).map(k => k.length) }`)
+	if got != `[7,4,64]` {
+		t.Fatalf("keys longer than 64 bytes must be skipped, not clipped: %s", got)
+	}
+}
+
+func TestToolErrorKeepsAtMost16Fields(t *testing.T) {
+	fields := make(map[string]string, 9100)
+	for i := range 9100 {
+		fields[fmt.Sprintf("f%04d", i)] = strings.Repeat("v", 1000)
+	}
+	got := runToolError(t, &sandbox.ToolError{Code: "c", Message: "m", Fields: fields},
+		`try { tools.x() } catch (e) { const k = Object.keys(e); [k.length, k[2], k[k.length - 1]] }`)
+	if got != `[18,"f0000","f0015"]` {
+		t.Fatalf("want message, code and the first 16 fields in key order: %s", got)
+	}
+}
+
+func TestToolErrorSkipsFieldsOverBudget(t *testing.T) {
+	fields := map[string]string{"z": "small"}
+	for i := range 12 {
+		fields[fmt.Sprintf("f%02d", i)] = strings.Repeat("v", 3000)
+	}
+	got := runToolError(t, &sandbox.ToolError{Code: "c", Message: "m", Fields: fields},
+		`try { tools.x() } catch (e) { const k = Object.keys(e); [k.length, k[k.length - 2], k[k.length - 1]] }`)
+	// Бюджет 32 КиБ на ключи и значения: влезают f00…f09 (10 × 3003 байт),
+	// f10 и f11 пропускаются, а меньшее z за ними ещё влезает.
+	if got != `[13,"f09","z"]` {
+		t.Fatalf("fields over the 32 KiB budget must be skipped in key order: %s", got)
 	}
 }
