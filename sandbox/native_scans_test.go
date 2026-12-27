@@ -68,6 +68,7 @@ var nativeScans = []struct{ name, setup, op string }{
 	{"normalize marks", `const s = "\u0301\u0316".repeat(1.5e6);`, `s.normalize("NFD")`},
 	{"localeCompare marks", `const s = "\u0301\u0316".repeat(1e6);`, `s.localeCompare("a")`},
 	{"regexp literal", `const r = new RegExp("a".repeat(1e6) + "b"), s = "a".repeat(5e6);`, `r.test(s)`},
+	{"regexp class of ranges", `let c = ""; for (let i = 0; i < 300; i++) c += String.fromCharCode(256 + i * 3) + "-" + String.fromCharCode(257 + i * 3); const s = "[" + c + "a".repeat(1.2e7) + "]";`, `new RegExp(s)`},
 	{"throw in a long function", `const f = new Function("a", "if (a) {" + "a.b;\n".repeat(150000) + "} for (;;) try { null.x } catch {}");`, `f(0)`},
 }
 
@@ -139,6 +140,9 @@ func TestPolledBuiltinsKeepResults(t *testing.T) {
 		{`"xay".replace(/(?<n>a)/, "[$<n>|$<n|$$|$&]")`, `"x[a|$<n|$|a]y"`},
 		{`["q\u0323\u0307".normalize("NFD") === "q\u0307\u0323".normalize("NFD"), "e\u0301".normalize("NFC") === "\u00e9", "e\u0301".localeCompare("\u00e9")]`, `[true,true,0]`},
 		{`[/^(a*)\1b/.exec("aaaab")[1], /(?<=\1(a))b/.exec("aab").index, new RegExp("a".repeat(1000) + "b").test("a".repeat(2000) + "b")]`, `["aa",2,true]`},
+		{`const v = Array.from({length: 3000}, (_, i) => "a" + i), names = v.join(); [new Function("var " + names + "; a2999 = 5; return () => () => eval('a2999')")()()(), new Function("return (" + names + ") => a1")()(1, 7), new Function("{ let " + names + "; if (1) { a5 = 3 } return a5 }")()]`, `[5,7,3]`},
+		{`const bad = s => { try { new Function(s); return "ok" } catch (e) { return e.name } }; const names = Array.from({length: 3000}, (_, i) => "a" + i).join(); [bad("return (" + names + ", a7) => 1"), bad("'use strict'; function f(" + names + ", a7) {}"), bad("let " + names + ", a7"), bad("return (" + names + ") => 1")]`, `["SyntaxError","SyntaxError","SyntaxError","ok"]`},
+		{`[/^[\u0100-\u0110a-cx]+$/.test("ab\u0105x"), /^[^a-c]$/i.test("B"), /^[\p{Lu}]+$/iu.test("aB"), /a||b/.exec("b")[0], new RegExp("(?<=" + "ab".repeat(3000) + ")c").test("ab".repeat(3000) + "c"), /^(?:(?:a{2,3})*b)+$/.test("aaaaabaab")]`, `[true,false,true,"",true,true]`},
 		{`[+(" ".repeat(1e5) + "12 "), Math.max("3", " 7 ", "5"), "0x10" == 16, "12" == 12n]`, `[12,7,true,true]`},
 		{`["  a b  ".trim(), "  a".trimStart(), "a  ".trimEnd(), " ".repeat(1e4).trim()]`, `["a b","a","a",""]`},
 	} {
@@ -198,6 +202,8 @@ func TestInterruptInsidePolledBuiltinsFreesEverything(t *testing.T) {
 		`const t = "$<".repeat(3000), m = "\u0301\u0316".repeat(2000), w = " ".repeat(1e5); ["a".replace(/(?<x>a)/, t), m.normalize("NFC"), m.localeCompare("a"), w.trim(), RegExp.escape(m), "a".anchor("\"".repeat(1e5)), new RegExp("/".repeat(1e5)).source].length`,
 		`[new RegExp("a".repeat(1000) + "b").test("a".repeat(2e4)), /^(a*)\1\1b/.test("a".repeat(200)), new RegExp("(?:" + Array(9000).fill("a").join("|") + ")").test("b")].length`,
 		`[JSON.parse(" ".repeat(3e5) + "[1]"), new Function("return " + "(".repeat(50) + " ".repeat(2e5) + "1" + ")".repeat(50))(), new Function(Array.from({length: 1500}, (_, i) => "let v" + i + " = " + i + "; v" + i + ";").join(""))].length`,
+		`const v = Array.from({length: 1500}, (_, i) => "a" + i), names = v.join(); const f = new Function("var " + names + "; return () => () => eval('var b0, b1, b2; a7')"); const g = new Function("return (" + names + ") => 1"), h = new Function("'use strict'; let " + names + "; for (;;) { if (a1) break; " + "a2 && a3;".repeat(500) + " break } class A { #p; #q; f() { return this.#p } }"); [typeof f()(), g()(), h()].length`,
+		`let c = ""; for (let i = 0; i < 300; i++) c += String.fromCharCode(256 + i * 3) + "-" + String.fromCharCode(257 + i * 3); [new RegExp("[" + c + "a".repeat(20000) + "]").test("a"), new RegExp("[a]".repeat(200), "i").test("a"), new RegExp("[\\p{L}]".repeat(50), "iu").test("a"), new RegExp("|".repeat(20000)).test("a"), new RegExp("(?<=" + "a".repeat(9000) + ")").test("a"), new RegExp("(?:".repeat(50) + "a".repeat(9000) + ")*".repeat(50)).flags].length`,
 	} {
 		full := mustOK(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: time.Minute}})
 		polls := sandbox.LastPolls(testEngine)
@@ -215,5 +221,47 @@ func TestInterruptInsidePolledBuiltinsFreesEverything(t *testing.T) {
 		if again := mustOK(t, sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: time.Minute}}); string(again.Value) != string(full.Value) {
 			t.Errorf("result changed after the interrupts: %.60s", src)
 		}
+	}
+}
+
+// Прерывание в любой точке компиляции не освобождает имена дважды: фаза меток
+// выбрасывает инструкции (строка-директива, код после return) вместе с их
+// именами, и повторное освобождение портило таблицу имён — вплоть до
+// зависания при сносе рантайма.
+func TestInterruptDuringLabelPassKeepsAtoms(t *testing.T) {
+	src := `const v = Array.from({length: 1500}, (_, i) => "a" + i), names = v.join();
+		new Function("'use strict'; 'dropped literal'; let " + names + "; for (;;) { if (a1) break; " + "'other literal'; a2 && a3;".repeat(500) + " break } return a1 ? typeof a2 === 'function' : a3.length; dead.code('unreachable name')");
+		new Function("with (a) { " + "b1 = b2; 'one more';".repeat(300) + " }");
+		(0, eval)("var " + names + "; function named1() {} 'last literal'"); 1`
+	req := sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: time.Minute}}
+	mustOK(t, req)
+	polls := sandbox.LastPolls(testEngine)
+	for n := uint64(1); n <= polls; n++ {
+		err := runBounded(t, context.Background(), sandbox.WithInterruptAt(req, n), 30*time.Second)
+		wantKind(t, err, sandbox.KindTimeout)
+		if leaked := sandbox.LastLeakedBytes(testEngine); leaked != 0 {
+			t.Fatalf("%d bytes leaked after an interrupt at poll %d of %d", leaked, n, polls)
+		}
+	}
+}
+
+// Проверка имён при компиляции квадратична, а лексем в ней нет: опросы должны
+// идти по работе, а не по длине текста. Считаются вопросы к хосту, без часов;
+// без списания каждая компиляция обходилась сотнями вопросов на секунды работы.
+func TestCompileNameChecksPollByWork(t *testing.T) {
+	const names = `const names = Array.from({length: 40000}, (_, i) => "a" + i).join();`
+	for name, src := range map[string]string{
+		"arrow parameters":          `new Function("return (" + names + ") => 1")`,
+		"strict parameters":         `new Function("'use strict'; function f(" + names + ") {}")`,
+		"variables seen by eval":    `new Function("var " + names + "; return () => eval('1')")`,
+		"eval in a nested function": `new Function("var " + names + "; return () => () => () => eval('1')")`,
+		"regexp empty alternatives": `new RegExp("|".repeat(1e5))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustOK(t, sandbox.Request{Source: names + src + "; 1", Limits: sandbox.Limits{Timeout: 5 * time.Minute, Memory: 112 << 20}})
+			if polls := sandbox.LastPolls(testEngine); polls < 3000 {
+				t.Fatalf("only %d polls, the work is not charged", polls)
+			}
+		})
 	}
 }

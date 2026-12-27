@@ -72,19 +72,19 @@ func TestDeadlineStopsLargeBufferFills(t *testing.T) {
 		`"x".repeat(4.5e8).length`,
 	} {
 		t.Run(src, func(t *testing.T) {
-			done := make(chan error, 1)
-			go func() {
-				_, err := e.Run(context.Background(), sandbox.Request{
-					Source: src,
-					Limits: sandbox.Limits{Timeout: 50 * time.Millisecond, Memory: 496 << 20},
-				})
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				wantKind(t, err, sandbox.KindTimeout)
-			case <-time.After(1500 * time.Millisecond):
-				t.Fatal("run did not stop within 1.5s")
+			// Без часов: сборка строки сама спрашивает хост о сроке, и отказ на
+			// сотом вопросе прерывает её. Время зависело бы от нагрузки.
+			req := sandbox.Request{Source: src, Limits: sandbox.Limits{Timeout: 5 * time.Minute, Memory: 496 << 20}}
+			if _, err := e.Run(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if polls := sandbox.LastPolls(e); polls < 1000 {
+				t.Fatalf("only %d polls while filling a large buffer", polls)
+			}
+			_, err := e.Run(context.Background(), sandbox.WithInterruptAt(req, 100))
+			wantKind(t, err, sandbox.KindTimeout)
+			if polls := sandbox.LastPolls(e); polls > 200 {
+				t.Fatalf("the fill went on for %d polls after the interrupt", polls-100)
 			}
 		})
 	}
