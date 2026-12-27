@@ -156,3 +156,38 @@ func BenchmarkMemoryFootprint(b *testing.B) {
 		})
 	}
 }
+
+// Операции, в которые добавлены опросы срока: цена на обычных данных.
+func BenchmarkPolledBuiltins(b *testing.B) {
+	ctx := context.Background()
+	for _, c := range []struct{ name, src string }{
+		{"typical_script", `const xs = []; for (let i = 0; i < 2000; i++) xs.push({id: i, k: "key" + (i * 7919 % 2000)});
+			xs.sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : 0);
+			const m = new Map(xs.map(x => [x.k, x])); let n = 0;
+			for (const x of xs) n += m.get(x.k).id;
+			const back = JSON.parse(JSON.stringify(xs.slice(0, 200)));
+			back.map(x => x.k.replace(/(\w+?)(\d+)/, "$2-$1")).join().length + n`},
+		{"indexOf_ints", `const a = Array.from({length: 1e5}, (_, i) => i); let n = 0; for (let i = 0; i < 100; i++) n += a.indexOf(-1) + a.includes(-1); n`},
+		{"indexOf_strings", `const a = Array.from({length: 1e5}, (_, i) => "key" + (1e5 + i)); let n = 0; for (let i = 0; i < 50; i++) n += a.indexOf("key000000"); n`},
+		{"sort_strings", `Array.from({length: 1e5}, (_, i) => "key" + i * 7919 % 100003).sort().length`},
+		{"string_compare", `const a = "status:active", b = "status:closed"; let n = 0; for (let i = 0; i < 2e6; i++) { if (a === b) n++; if (a < b) n++ } n`},
+		{"map_strings", `const m = new Map; for (let i = 0; i < 2e5; i++) m.set("key" + i % 5000, i); m.size`},
+		{"inherited_methods", `class A { f() { return 1 } } class B extends A {} class C extends B {} class D extends C {}
+			const o = new D; let n = 0; for (let i = 0; i < 2e6; i++) n += o.f(); n`},
+		{"dynamic_keys", `const o = {}; for (let i = 0; i < 5e5; i++) o["key" + i % 1000] = i; Object.keys(o).length`},
+		{"object_spread", `let o = {a: 1, b: 2, c: 3, d: 4}; for (let i = 0; i < 2e5; i++) o = {...o, a: i}; o.a`},
+		{"number_parse", `let n = 0; for (let i = 0; i < 1e6; i++) n += +"12345.5"; n`},
+		{"regexp", `const s = "id=123; name=alpha; ".repeat(2000); let n = 0; for (const m of s.matchAll(/(\w+)=(\w+)/g)) n += m[2].length; n`},
+		{"regexp_steps", `const s = "lorem ipsum dolor ".repeat(2e4); let n = 0; for (let i = 0; i < 10; i++) n += /[a-z]+ \d|dolor sit/.test(s); n`},
+		{"bigint_2048", `const a = (1n << 2048n) - 3n, b = (1n << 1024n) - 5n; let x = 0n; for (let i = 0; i < 2e4; i++) x = a * b / b % a; String(x).length`},
+		{"compile", `const s = "function f(a, b) { let c = a + b; for (let i = 0; i < c; i++) { if (i % 2) c += i } return c }\n".repeat(3000); new Function(s); 1`},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			for b.Loop() {
+				if _, err := testEngine.Run(ctx, sandbox.Request{Source: c.src, Limits: sandbox.Limits{Timeout: time.Minute, Memory: 112 << 20}}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
