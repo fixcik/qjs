@@ -13,7 +13,7 @@
 | wazero | v1.12.0, компилятор (по умолчанию), без `WithCloseOnContextDone`, если не сказано иное |
 | QuickJS-ng | `d01ca4491fb2` (v0.10.1-72) + `sandbox/csrc/quickjs-sandbox.patch` |
 | Сборка | wasi-sdk 34.0 (clang 23.1.0), binaryen 133, `-O2`, `wasm-opt -O3` |
-| `qjs.wasm` | 820 746 байт, sha256 `7ab8b57a807445b32087a593d2dc57d652f2f281675472e884eb9203286621ce` |
+| `qjs.wasm` | 820 766 байт, sha256 `12c52c69f0817d7f15f3163c1bb10d2827e410b3540517db346b474c0e3ab6a9` |
 
 Команда: `cd sandbox && go test -run '^$' -bench . -benchmem -count 5`. Ниже — медиана пяти прогонов.
 Машина не выделенная. Таблица скорости снята на сборке за коммитом с платой за вызовы функций на C
