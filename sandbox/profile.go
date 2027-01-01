@@ -196,17 +196,9 @@ func (m *fixedMemory) Reallocate(size uint64) []byte { return m.buf[:size] }
 
 func (m *fixedMemory) Free() {}
 
-// start запускает такты. compiled — время, которое запуск уже потратил на
-// компиляцию для кэша байткода: она шла на другом экземпляре и без тактов,
-// поэтому записывается одним отсчётом этапа "(compile)".
-func (p *profiler) start(compiled time.Duration) {
+func (p *profiler) start() {
 	if p == nil {
 		return
-	}
-	if compiled > 0 {
-		var frame [profFrameSize]byte
-		copy(frame[profFrameHead:], "(compile)")
-		p.add(frame[:], compiled)
 	}
 	go func() {
 		defer close(p.done)
@@ -216,6 +208,18 @@ func (p *profiler) start(compiled time.Duration) {
 			atomic.StoreUint32(p.tick, 1)
 		}
 	}()
+}
+
+// compiled записывает компиляцию для кэша байткода одним отсчётом этапа
+// "(compile)": она шла на другом экземпляре и без тактов. Часы запуска
+// переведены вперёд на d.
+func (p *profiler) compiled(d time.Duration) {
+	if p == nil {
+		return
+	}
+	var frame [profFrameSize]byte
+	copy(frame[profFrameHead:], "(compile)")
+	p.add(frame[:], p.last+d)
 }
 
 // stop возвращается, когда горутина больше не тронет память экземпляра.

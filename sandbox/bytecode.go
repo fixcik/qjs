@@ -18,13 +18,16 @@ type bytecode struct {
 	grow uint32 // прирост памяти рантайма при компиляции
 }
 
-// maxRequestBytes — предел буферов запроса вместе с байткодом. Они лежат в
-// линейной памяти вне Limits.Memory, в запасе reservedWasmMemory: байткод не
-// должен отнять память, которой запуску без кэша хватило бы.
-const maxRequestBytes = reservedWasmMemory / 2
+// maxBytecodeBytes — наибольший байткод, который получает запуск. Он лежит в
+// линейной памяти вне Limits.Memory, и экземпляр получает под него столько же
+// сверх MaxMemoryBytes: байткод не отнимает память, которой запуску без кэша
+// хватило бы.
+const maxBytecodeBytes = 8 << 20
 
-func (bc bytecode) fits(p prepared) bool {
-	return len(p.source)+len(p.input)+len(p.tools)+len(bc.code) <= maxRequestBytes
+// compilation — расход компиляции для кэша: время и опросы срока.
+type compilation struct {
+	time  time.Duration
+	polls uint64
 }
 
 // cacheKey — всё, от чего зависит результат компиляции. Пределы в ключе ради
@@ -47,6 +50,7 @@ const cacheEntryOverhead = 256
 // гость получает их копию.
 type bytecodeCache struct {
 	max      int
+	maxCode  int          // байткод длиннее не хранится
 	compiled atomic.Int64 // сколько раз скрипт компилировался для кэша
 
 	mu    sync.Mutex
@@ -62,8 +66,9 @@ type cacheEntry struct {
 
 func (e *cacheEntry) size() int { return len(e.bc.code) + cacheEntryOverhead }
 
-func newBytecodeCache(maxBytes int) *bytecodeCache {
-	return &bytecodeCache{max: maxBytes, order: list.New(), items: make(map[cacheKey]*list.Element)}
+// newBytecodeCache: room — место под байткод в экземпляре запуска.
+func newBytecodeCache(maxBytes, room int) *bytecodeCache {
+	return &bytecodeCache{max: maxBytes, maxCode: min(room, maxBytes-cacheEntryOverhead), order: list.New(), items: make(map[cacheKey]*list.Element)}
 }
 
 func (c *bytecodeCache) get(k cacheKey) (bytecode, bool) {
@@ -77,12 +82,11 @@ func (c *bytecodeCache) get(k cacheKey) (bytecode, bool) {
 	return el.Value.(*cacheEntry).bc, true
 }
 
-// put запоминает байткод. Запись больше всего предела не хранится: она
-// вытеснила бы остальные и не поместилась бы сама.
+// put запоминает байткод не длиннее maxCode.
 func (c *bytecodeCache) put(k cacheKey, bc bytecode) {
 	entry := &cacheEntry{key: k, bc: bc}
 	if entry.size() > c.max {
-		return
+		return // предел меньше и пустой записи
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -99,26 +103,18 @@ func (c *bytecodeCache) put(k cacheKey, bc bytecode) {
 	}
 }
 
-// bytecode отдаёт байткод для запуска p; пустой — запуск идёт по тексту. spent и polls — время и
-// опросы срока компиляции: они расходуют предел запуска. Ошибка — сбой
-// движка; неудача компиляции ошибкой не считается, о ней сообщит запуск.
-func (e *Engine) bytecode(ctx context.Context, p prepared, interruptAt uint64) (bc bytecode, spent time.Duration, polls uint64, err error) {
-	if e.cache == nil || !(bytecode{}).fits(p) {
-		return bytecode{}, 0, 0, nil
+// bytecode отдаёт байткод для запуска p из кэша или снимает его на чистом
+// экземпляре; пустой — запуск идёт по тексту. compiled — расход компиляции,
+// если она была: его несёт запуск, который загрузил этот байткод или не начался
+// из-за исчерпанного срока. Ошибка — сбой движка; неудача компиляции ошибкой не
+// считается, о ней сообщит запуск.
+func (e *Engine) bytecode(ctx context.Context, p prepared, interruptAt uint64) (bc bytecode, compiled compilation, err error) {
+	if e.cache == nil {
+		return bytecode{}, compilation{}, nil
 	}
-	bc, spent, polls, err = e.cachedOrCompiled(ctx, p, interruptAt)
-	if err == nil && len(bc.code) > 0 && !bc.fits(p) {
-		// Текст скомпилирует сам запуск: время снятия с него не списывается.
-		return bytecode{}, 0, 0, nil
-	}
-	return bc, spent, polls, err
-}
-
-// cachedOrCompiled находит байткод в кэше или снимает его на чистом экземпляре.
-func (e *Engine) cachedOrCompiled(ctx context.Context, p prepared, interruptAt uint64) (bc bytecode, spent time.Duration, polls uint64, err error) {
 	key := newCacheKey(p)
 	if bc, ok := e.cache.get(key); ok {
-		return bc, 0, 0, nil
+		return bc, compilation{}, nil
 	}
 	e.cache.compiled.Add(1)
 	// Только новый экземпляр: в экземпляре из пула исполнялся чужой код, и
@@ -126,36 +122,36 @@ func (e *Engine) cachedOrCompiled(ctx context.Context, p prepared, interruptAt u
 	inst, err := e.newInstance(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return bytecode{}, 0, 0, nil // исход отмены сообщит запуск
+			return bytecode{}, compilation{}, nil // исход отмены сообщит запуск
 		}
-		return bytecode{}, 0, 0, err
+		return bytecode{}, compilation{}, err
 	}
 	defer inst.close()
 
 	st := &runState{ctx: ctx, req: &Request{interruptAt: interruptAt}, limits: p.limits, start: time.Now()}
 	gctx := context.WithValue(ctx, stateKey{}, st)
 	ok, err := inst.compile(gctx, p)
-	spent = time.Since(st.start)
+	compiled = compilation{time: time.Since(st.start), polls: st.polls}
 	if ctx.Err() != nil || inst.flags&flagTimedOut != 0 {
 		// Срок — исход этого запуска, а не свойство текста: запуск
 		// начнётся с исчерпанным бюджетом и сам его сообщит.
-		return bytecode{}, spent, st.polls, nil
+		return bytecode{}, compiled, nil
 	}
 	if err == nil && ok {
 		bc, err = inst.serialize(gctx)
 		if ctx.Err() != nil {
-			return bytecode{}, spent, st.polls, nil
+			return bytecode{}, compiled, nil
 		}
 	}
-	if err != nil || len(bc.code) == 0 {
-		// Запуск скомпилирует текст заново, поэтому время этой попытки с
-		// него не списывается. Ловушка — такой же отказ: о ней тоже
-		// сообщит запуск.
+	if err != nil || len(bc.code) == 0 || len(bc.code) > e.cache.maxCode {
+		// Пустая запись: этот текст запуски компилируют сами, поэтому
+		// расход этой попытки на них не ложится. Ловушка — такой же отказ:
+		// о ней тоже сообщит запуск.
 		e.cache.put(key, bytecode{})
-		return bytecode{}, 0, 0, nil
+		return bytecode{}, compilation{}, nil
 	}
 	e.cache.put(key, bc)
-	return bc, spent, st.polls, nil
+	return bc, compiled, nil
 }
 
 // compile компилирует p.source; false — скрипт не скомпилировался.

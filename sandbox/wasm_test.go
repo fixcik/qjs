@@ -31,7 +31,7 @@ func TestWasmImportsAreAllowlisted(t *testing.T) {
 	}
 	slices.Sort(got)
 	want := []string{
-		"sandbox.call", "sandbox.interrupt", "sandbox.output", "sandbox.profile", "sandbox.take",
+		"sandbox.bytecode_loaded", "sandbox.call", "sandbox.interrupt", "sandbox.output", "sandbox.profile", "sandbox.take",
 		"wasi_snapshot_preview1.clock_time_get", "wasi_snapshot_preview1.fd_close",
 		"wasi_snapshot_preview1.fd_fdstat_get", "wasi_snapshot_preview1.fd_seek",
 		"wasi_snapshot_preview1.fd_write",

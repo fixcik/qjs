@@ -257,12 +257,39 @@ func TestBytecodeCacheIsBounded(t *testing.T) {
 	if entries < 2 {
 		t.Fatalf("%d entries left, want several", entries)
 	}
-	// Байткод больше всего кэша не хранится и чужих записей не вытесняет.
-	if _, err := e.Run(context.Background(), sandbox.Request{Source: fmt.Sprintf(`%q.length`, strings.Repeat("x", limit))}); err != nil {
-		t.Fatal(err)
-	}
-	if n, _, _ := sandbox.CacheStats(e); n != entries {
-		t.Fatalf("an oversized script changed the cache: %d entries, want %d", n, entries)
+}
+
+// Байткод, который не поместится в кэш или в экземпляр запуска, снимается один
+// раз: запись остаётся пустой, а запуски идут по тексту.
+func TestOversizedBytecodeIsCompiledOnce(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		cacheBytes int
+		sourceSize int
+	}{
+		{"larger than the cache", 16 << 10, 16 << 10},
+		{"larger than the room in an instance", 64 << 20, 9 << 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: c.cacheBytes})
+			r := sandbox.Request{
+				Source: fmt.Sprintf(`%q.length`, strings.Repeat("x", c.sourceSize)),
+				Limits: sandbox.Limits{MaxSourceBytes: 16 << 20, Timeout: time.Minute},
+			}
+			for range 3 {
+				res, err := e.Run(context.Background(), r)
+				if err != nil || string(res.Value) != fmt.Sprint(c.sourceSize) {
+					t.Fatalf("got %s %v", res.Value, err)
+				}
+				if sandbox.LastFromBytecode(e) {
+					t.Fatal("an oversized bytecode was used")
+				}
+			}
+			entries, used, compiled := sandbox.CacheStats(e)
+			if entries != 1 || used > 1<<10 || compiled != 1 {
+				t.Fatalf("%d entries, %d bytes, %d compilations, want one empty entry and one compilation", entries, used, compiled)
+			}
+		})
 	}
 }
 
@@ -485,7 +512,7 @@ func TestSerializationOutOfMemory(t *testing.T) {
 				t.Fatalf("%d KiB: got %+v, want %+v", kib, got, want)
 			}
 		}
-		if code, ok := sandbox.CachedBytecode(cached, r); ok && len(code) == 0 && want.Kind == "" {
+		if code, ok := sandbox.CachedBytecode(cached, r); ok && len(code) == 0 && want.Kind == "" && sandbox.SerializationFails(cached, r) {
 			refused++
 		}
 	}
@@ -494,22 +521,103 @@ func TestSerializationOutOfMemory(t *testing.T) {
 	}
 }
 
-// Большой input: байткод не отнимает у него память вне Limits.Memory.
+// Байткоду отведена своя память экземпляра: большому input и куче под самый
+// предел движка достаётся не меньше, чем без кэша.
 func TestBytecodeLeavesRoomForInput(t *testing.T) {
 	e := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: testCacheBytes})
-	run := func(n int) bool {
-		t.Helper()
+	for _, n := range []int{1 << 10, 9 << 20, 1 << 10} {
 		input := json.RawMessage(`"` + strings.Repeat("i", n) + `"`)
 		res, err := e.Run(context.Background(), sandbox.Request{Source: `input.length`, Input: input, Limits: sandbox.Limits{Timeout: time.Minute}})
 		if err != nil || string(res.Value) != fmt.Sprint(n) {
 			t.Fatalf("input of %d bytes: %s %v", n, res.Value, err)
 		}
-		return sandbox.LastFromBytecode(e)
+		if !sandbox.LastFromBytecode(e) {
+			t.Fatalf("input of %d bytes: want a run from bytecode", n)
+		}
 	}
-	if !run(1 << 10) {
-		t.Fatal("a small input must use bytecode")
+}
+
+func TestBytecodeLeavesRoomForHeapAtEngineLimit(t *testing.T) {
+	r := sandbox.Request{
+		Source: "0&&(()=>{" + strings.Repeat("(a=>a);", 120000) + "});const a=[];for(let i=0;i<input;i++)a.push({i});a.length",
+		Input:  json.RawMessage(`950000`),
+		Limits: sandbox.Limits{Memory: 112 << 20, Timeout: time.Minute},
 	}
-	if run(9 << 20) {
-		t.Fatal("a large input must not share its memory with bytecode")
+	want, _ := outcomeOf(t, newTestEngine(t, sandbox.Options{}), r)
+	if want.Value != "950000" {
+		t.Fatalf("without the cache: %+v", want)
+	}
+	cached := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: 32 << 20})
+	for _, pass := range []string{"miss", "hit"} {
+		if got, _ := outcomeOf(t, cached, r); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %+v, want %+v", pass, got, want)
+		}
+		if !sandbox.LastFromBytecode(cached) {
+			t.Fatalf("%s: want a run from bytecode", pass)
+		}
+	}
+}
+
+// У предельного движка места под байткод нет: кэш выключен, запуски идут.
+func TestBytecodeCacheIsOffAtMaxEngineMemory(t *testing.T) {
+	e := newTestEngine(t, sandbox.Options{MaxMemoryBytes: sandbox.MaxEngineMemory, BytecodeCacheBytes: testCacheBytes})
+	if res, err := e.Run(context.Background(), sandbox.Request{Source: `1 + 1`}); err != nil || string(res.Value) != "2" {
+		t.Fatalf("got %s %v", res.Value, err)
+	}
+	if sandbox.LastFromBytecode(e) {
+		t.Fatal("bytecode took memory above MaxEngineMemory")
+	}
+}
+
+// У предела памяти запуск компилирует текст сам: компиляция для кэша с него не
+// списывается, иначе срок расходовался бы дважды.
+func TestTextRunDoesNotPayForCacheCompilation(t *testing.T) {
+	plain := newTestEngine(t, sandbox.Options{})
+	cached := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: 32 << 20})
+	r := sandbox.Request{
+		Source: "0&&(x=>{" + strings.Repeat("x`a`;", 100000) + "});1",
+		Limits: sandbox.Limits{Timeout: time.Minute},
+	}
+	_, usage := outcomeOf(t, plain, r)
+	r.Limits.Memory = usage.PeakMemoryBytes + 2<<20
+	want, _ := outcomeOf(t, plain, r)
+	polls := sandbox.LastPolls(plain)
+	for _, pass := range []string{"miss", "hit"} {
+		if got, _ := outcomeOf(t, cached, r); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %+v, want %+v", pass, got, want)
+		}
+		if sandbox.LastFromBytecode(cached) {
+			t.Fatalf("%s: want a run from the source", pass)
+		}
+		if got := sandbox.LastPolls(cached); got > polls {
+			t.Errorf("%s: %d polls, want at most %d as without the cache", pass, got, polls)
+		}
+	}
+	if code, _ := sandbox.CachedBytecode(cached, r); len(code) == 0 {
+		t.Fatal("no bytecode was offered to the run")
+	}
+}
+
+// Срок, который компиляция и подготовка запуска исчерпали вместе, замечается и
+// у скрипта без своих опросов.
+func TestChargedCompilationStopsTheRun(t *testing.T) {
+	r := sandbox.Request{
+		Source: "0&&(()=>{" + strings.Repeat("(a=>a);", 5000) + "});1",
+		Input:  json.RawMessage("[" + strings.Repeat("{},", 20000) + "{}]"),
+		Limits: sandbox.Limits{Timeout: time.Minute},
+	}
+	probe := func(r sandbox.Request) uint64 {
+		e := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: testCacheBytes})
+		if _, err := e.Run(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		return sandbox.LastPolls(e)
+	}
+	total := probe(r)
+	e := newTestEngine(t, sandbox.Options{BytecodeCacheBytes: testCacheBytes})
+	_, err := e.Run(context.Background(), sandbox.WithInterruptAt(r, total))
+	wantKind(t, err, sandbox.KindTimeout)
+	if code, _ := sandbox.CachedBytecode(e, r); len(code) == 0 {
+		t.Fatal("the compilation itself was interrupted")
 	}
 }

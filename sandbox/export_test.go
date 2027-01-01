@@ -88,3 +88,22 @@ func LastFromBytecode(e *Engine) bool { return e.lastFromCode.Load() }
 
 // IdleInstances — сколько экземпляров простаивает в пуле.
 func IdleInstances(e *Engine) int { return len(e.pool) }
+
+// SerializationFails — скрипт компилируется, но снять его байткод не удаётся.
+func SerializationFails(e *Engine, r Request) bool {
+	p, err := e.prepare(r)
+	if err != nil {
+		return false
+	}
+	ctx := context.Background()
+	inst, err := e.newInstance(ctx)
+	if err != nil {
+		return false
+	}
+	defer inst.close()
+	if ok, err := inst.compile(ctx, p); err != nil || !ok {
+		return false
+	}
+	bc, err := inst.serialize(ctx)
+	return err != nil || len(bc.code) == 0
+}

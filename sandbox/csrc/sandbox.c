@@ -28,6 +28,9 @@
 
 /* Хост решает, прервать ли скрипт: истёк срок или отменён контекст. */
 IMPORT("interrupt") extern int32_t host_interrupt(void);
+/* Скрипт загружен из байткода: хост списывает с запуска его компиляцию, если
+ * она была. Истёк ли после этого срок, покажет ближайший опрос. */
+IMPORT("bytecode_loaded") extern void host_bytecode_loaded(void);
 /*
  * Вызов тула хоста. Возвращает код (BRIDGE_*) и длину ответа в *out_len;
  * сам ответ (JSON результата или текст ошибки) забирается host_take.
@@ -717,6 +720,7 @@ static JSValue load(JSContext *ctx, const char *src, size_t src_len, Bytecode co
     if (st.peak < compile_peak)
         st.peak = compile_peak;
     st.from_bytecode = 1;
+    host_bytecode_loaded();
     return fn;
 }
 

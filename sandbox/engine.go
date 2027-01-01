@@ -70,6 +70,10 @@ type Options struct {
 	// Usage — прежними. Первый запуск текста дороже: он компилируется на
 	// отдельном чистом экземпляре (docs/bytecode-cache.md). 0 (по умолчанию)
 	// и отрицательное значение — без кэша.
+	//
+	// Под байткод экземпляр получает до 8 МиБ линейной памяти сверх
+	// MaxMemoryBytes, но вместе не больше MaxEngineMemory: если
+	// MaxMemoryBytes равен ей, кэша нет.
 	BytecodeCacheBytes int
 }
 
@@ -116,8 +120,14 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 	if opts.MaxMemoryBytes <= reservedWasmMemory || opts.MaxMemoryBytes > MaxEngineMemory {
 		return nil, fmt.Errorf("sandbox: MaxMemoryBytes must be in (%d, %d]", reservedWasmMemory, MaxEngineMemory)
 	}
+	memory := opts.MaxMemoryBytes
+	var cache *bytecodeCache
+	if room := min(maxBytecodeBytes, MaxEngineMemory-memory); opts.BytecodeCacheBytes > 0 && room > 0 {
+		cache = newBytecodeCache(opts.BytecodeCacheBytes, int(room))
+		memory += room
+	}
 	cfg := wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(uint32(opts.MaxMemoryBytes / wasmPageSize)).
+		WithMemoryLimitPages(uint32(memory / wasmPageSize)).
 		WithCloseOnContextDone(opts.CloseOnContextDone)
 	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
 	if err := instantiateHostModules(ctx, rt); err != nil {
@@ -128,10 +138,6 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 	if err != nil {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("sandbox: compile qjs.wasm: %w", err)
-	}
-	var cache *bytecodeCache
-	if opts.BytecodeCacheBytes > 0 {
-		cache = newBytecodeCache(opts.BytecodeCacheBytes)
 	}
 	return &Engine{
 		cache:     cache,
@@ -180,7 +186,7 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	if ctx.Err() != nil {
 		return cancelled(ctx)
 	}
-	code, spent, polls, err := e.bytecode(ctx, p, req.interruptAt)
+	code, compiled, err := e.bytecode(ctx, p, req.interruptAt)
 	if err != nil {
 		return Result{}, err
 	}
@@ -201,9 +207,12 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	e.lastStartPages.Store(inst.mod.Memory().Size() / wasmPageSize)
 
-	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now().Add(-spent), polls: polls, prof: prof}
+	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now(), prof: prof, compiled: compiled}
 	inst.state = st
-	prof.start(spent)
+	if len(code.code) == 0 {
+		st.chargeCompilation() // срок вышел на ней: загружать нечего
+	}
+	prof.start()
 	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), p, code, req.Seed)
 	prof.stop()
 	st.usage.Duration = time.Since(st.start)

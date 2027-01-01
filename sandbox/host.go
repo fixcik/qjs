@@ -66,6 +66,8 @@ type runState struct {
 	usage Usage
 	polls uint64    // опросы срока за запуск (для Request.interruptAt)
 	prof  *profiler // nil — запуск без профиля
+
+	compiled compilation // ещё не списанная компиляция для кэша байткода
 }
 
 func stateFrom(ctx context.Context) *runState {
@@ -77,6 +79,7 @@ func instantiateHostModules(ctx context.Context, rt wazero.Runtime) error {
 	b := rt.NewHostModuleBuilder("sandbox")
 	i32 := api.ValueTypeI32
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostInterrupt), nil, []api.ValueType{i32}).Export("interrupt")
+	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostBytecodeLoaded), nil, nil).Export("bytecode_loaded")
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostCall), []api.ValueType{i32, i32, i32, i32, i32}, []api.ValueType{i32}).Export("call")
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostTake), []api.ValueType{i32}, nil).Export("take")
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostOutput), []api.ValueType{i32, i32, i32}, nil).Export("output")
@@ -111,6 +114,26 @@ func (st *runState) expired() bool {
 		return true
 	}
 	return st.jsTime() > st.limits.Timeout
+}
+
+// hostBytecodeLoaded: скрипт загружен из байткода. Только теперь ясно, что
+// запуск не станет компилировать текст сам, и компиляция для кэша — его расход.
+func hostBytecodeLoaded(ctx context.Context, _ api.Module, _ []uint64) {
+	if st := stateFrom(ctx); st != nil {
+		st.chargeCompilation()
+	}
+}
+
+// chargeCompilation списывает с запуска компиляцию для кэша, один раз.
+func (st *runState) chargeCompilation() {
+	c := st.compiled
+	if c == (compilation{}) {
+		return
+	}
+	st.compiled = compilation{}
+	st.start = st.start.Add(-c.time)
+	st.polls += c.polls
+	st.prof.compiled(c.time)
 }
 
 // jsTime — часы бюджета: время запуска без времени внутри Host.Call.
