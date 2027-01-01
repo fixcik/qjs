@@ -184,7 +184,13 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	inst, err := e.acquire(ctx)
+	var prof *profiler
+	var inst *instance
+	if req.Profile {
+		inst, prof, err = e.acquireProfiled(ctx, req.AsFunction)
+	} else {
+		inst, err = e.acquire(ctx)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			// С CloseOnContextDone отмена во время создания экземпляра
@@ -195,9 +201,11 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	e.lastStartPages.Store(inst.mod.Memory().Size() / wasmPageSize)
 
-	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now().Add(-spent), polls: polls}
+	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now().Add(-spent), polls: polls, prof: prof}
 	inst.state = st
+	prof.start(spent)
 	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), p, code, req.Seed)
+	prof.stop()
 	st.usage.Duration = time.Since(st.start)
 	st.usage.JSDuration = st.usage.Duration - st.usage.BridgeDuration
 	inst.state = nil
@@ -208,17 +216,17 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 		if te := st.trapError(inst.flags, err); te != nil {
 			// Ловушка при поднятом флаге предела — его исход: например,
 			// недосмотренный отказ выделения в C.
-			return Result{Error: te, Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage}, te
+			return Result{Error: te, Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage, Profile: st.profile()}, te
 		}
 		return Result{}, fmt.Errorf("sandbox: run: %w", err)
 	}
 	e.lastLeaked.Store(inst.leaked)
 	e.lastAllocPolls.Store(inst.allocPolls)
 	e.lastFromCode.Store(inst.fromCode)
-	if inst.leaked != 0 || inst.flags != 0 {
+	if inst.leaked != 0 || inst.flags != 0 || prof != nil {
 		// Рантайм освободился не целиком, или запуск упёрся в предел,
 		// срок или обрыв: пути отказа в C проверены хуже обычных, поэтому
-		// экземпляр больше не используем.
+		// экземпляр больше не используем. Профильный — всегда на один запуск.
 		inst.close()
 	} else {
 		e.release(inst)
@@ -270,12 +278,15 @@ func (e *Engine) prepare(req Request) (prepared, error) {
 		// Обёртка на той же первой строке: номера строк в стеке и в
 		// синтаксических ошибках не сдвигаются (сдвигается только колонка
 		// первой строки).
-		p.source = []byte("(async function () {" + req.Source + "\n})()")
+		p.source = []byte(asFunctionPrefix + req.Source + "\n})()")
 	}
 	var err error
 	p.tools, err = encodeTools(req.Tools)
 	return p, err
 }
+
+// asFunctionPrefix — обёртка Request.AsFunction перед текстом скрипта.
+const asFunctionPrefix = "(async function () {"
 
 func encodeTools(names []string) ([]byte, error) {
 	var b strings.Builder
