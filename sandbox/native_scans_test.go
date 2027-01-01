@@ -69,6 +69,8 @@ var nativeScans = []struct{ name, setup, op string }{
 	{"localeCompare marks", `const s = "\u0301\u0316".repeat(1e6);`, `s.localeCompare("a")`},
 	{"regexp literal", `const r = new RegExp("a".repeat(1e6) + "b"), s = "a".repeat(5e6);`, `r.test(s)`},
 	{"regexp class of ranges", `let c = ""; for (let i = 0; i < 300; i++) c += String.fromCharCode(256 + i * 3) + "-" + String.fromCharCode(257 + i * 3); const s = "[" + c + "a".repeat(1.2e7) + "]";`, `new RegExp(s)`},
+	{"regexp split", missingInLong, `for (;;) s.split(/[xy]z/)`},
+	{"regexp split by every character", missingInLong, `for (;;) s.split(/a/, 4e6).length = 0`},
 	{"regexp greedy repeat", missingInLong, `for (;;) /^a+b$/.test(s)`},
 	{"regexp quadratic repeat", missingInLong, `/a+b/.test(s)`},
 	{"throw in a long function", `const f = new Function("a", "if (a) {" + "a.b;\n".repeat(150000) + "} for (;;) try { null.x } catch {}");`, `f(0)`},
