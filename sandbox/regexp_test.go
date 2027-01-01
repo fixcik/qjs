@@ -2,6 +2,7 @@ package sandbox_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/fixcik/qjs/sandbox"
 )
@@ -105,6 +106,21 @@ func TestRegExpBehaviour(t *testing.T) {
 				t.Fatalf("got  %s\nwant %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// Быстрый путь normalize отвечает только за символы, которым NFC безразличен
+// и рядом с любыми соседями. Длинный путь включает иероглиф в начале строки.
+func TestNormalizeFastPathMatchesTheTable(t *testing.T) {
+	res := mustOK(t, sandbox.Request{Source: `
+		const bad = [], all = [];
+		for (let c = 1; c < 0x2200; c++) all.push(String.fromCharCode(c));
+		const check = s => s.normalize() === ("中" + s).normalize().slice(1);
+		for (const c of all) if (!check(c) || !check("и" + c) || !check(c + "\u0306")) bad.push(c.charCodeAt(0));
+		for (const a of all.slice(0, 0x530)) { let s = ""; for (const b of all.slice(0, 0x530)) s += a + b; if (!check(s)) bad.push(a.charCodeAt(0)) }
+		bad`, Limits: sandbox.Limits{Timeout: 30 * time.Second}})
+	if string(res.Value) != "[]" {
+		t.Fatalf("the fast path changes the result for %s", res.Value)
 	}
 }
 

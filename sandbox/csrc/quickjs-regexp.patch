@@ -1,10 +1,9 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -246,6 +246,26 @@
-     struct JSValueLink *next;
+@@ -247,6 +247,26 @@
      JSValueConst value;
  } JSValueLink;
-+
+ 
 +/* Кэш скомпилированных регулярок (docs/regexp-speed.md). Шаблон — своя копия
 + * символов, а не ссылка на строку скрипта: чужая строка может держать длинного
 + * родителя или стать атомом, а кэш чистится и изнутри аллокатора. */
@@ -24,9 +23,10 @@
 +    uint32_t bytes; /* шаблоны и байткод всех записей */
 +    uint32_t next;  /* какую запись занимать следующей: вытеснение по кругу */
 +} SandboxRegExpCache;
- 
++
  struct JSRuntime {
      JSMallocFunctions mf;
+     JSMallocState malloc_state;
 @@ -279,6 +299,7 @@
  #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
      struct list_head string_list; /* list of JSString.link */
@@ -112,7 +112,57 @@
                  pr = &p->prop[0];
              } else {
                  /* only used for the first array */
-@@ -45819,23 +45856,21 @@
+@@ -44945,6 +44982,33 @@
+  fail:
+     string_buffer_free(b);
+     return JS_EXCEPTION;
++}
++
++/* Символы, которые NFC не меняет ни сами по себе, ни рядом с другими: класс
++ * сочетания 0, NFC_Quick_Check=Yes. Список неполный, но в него целиком
++ * попадает обычный русский и английский текст. */
++static inline bool sandbox_nfc_inert(uint32_t c)
++{
++    return c < 0x300 ||
++        (c >= 0x400 && c < 0x530 && !(c >= 0x483 && c <= 0x487)) ||
++        (c >= 0x2010 && c <= 0x2027) ||
++        c == 0x20BD || c == 0x2116;
++}
++
++/* 1 — строка целиком из таких символов, 0 — не известно, -1 — исключение. */
++static int sandbox_is_nfc(JSContext *ctx, JSString *p)
++{
++    uint32_t i;
++
++    if (!p->is_wide_char)
++        return 1;
++    for(i = 0; i < p->len; i++) {
++        if (!sandbox_nfc_inert(str16(p)[i]))
++            return 0;
++        if ((i & 0xffff) == 0xffff && SANDBOX_CHARGE(ctx, 0x10000 >> 3))
++            return -1;
++    }
++    return 1;
+ }
+ 
+ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -44960,6 +45024,15 @@
+     val = JS_ToStringCheckObject(ctx, this_val);
+     if (JS_IsException(val))
+         return val;
++    if (argc == 0 || JS_IsUndefined(argv[0])) {
++        int r = sandbox_is_nfc(ctx, JS_VALUE_GET_STRING(val));
++        if (r > 0)
++            return val;
++        if (r < 0) {
++            JS_FreeValue(ctx, val);
++            return JS_EXCEPTION;
++        }
++    }
+     buf = NULL; // appease bogus -Wmaybe-uninitialized warning
+     buf_len = JS_ToUTF32String(ctx, &buf, val);
+     JS_FreeValue(ctx, val);
+@@ -45819,23 +45892,21 @@
      JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->pattern));
  }
  
@@ -142,7 +192,7 @@
          /* XXX: re_flags = LRE_FLAG_OCTAL unless strict mode? */
          for (i = 0; i < len; i++) {
              switch(str[i]) {
-@@ -45869,7 +45904,8 @@
+@@ -45869,7 +45940,8 @@
              if ((re_flags & mask) != 0) {
              bad_flags:
                  JS_FreeCString(ctx, str);
@@ -152,7 +202,7 @@
              }
              re_flags |= mask;
          }
-@@ -45877,9 +45913,25 @@
+@@ -45877,9 +45949,25 @@
      }
  
      if (re_flags & LRE_FLAG_UNICODE)
@@ -180,7 +230,7 @@
      str = JS_ToCStringLen2(ctx, &len, pattern, !(re_flags & LRE_FLAG_UNICODE));
      if (!str)
          return JS_EXCEPTION;
-@@ -45902,8 +45954,130 @@
+@@ -45902,6 +45990,128 @@
      ret = js_new_string8_len(ctx, (char *)re_bytecode_buf, re_bytecode_len);
      js_free(ctx, re_bytecode_buf);
      return ret;
@@ -245,8 +295,8 @@
 +            return js_dup(JS_MKPTR(JS_TAG_STRING, e->bytecode));
 +    }
 +    return JS_UNDEFINED;
- }
- 
++}
++
 +static void sandbox_regexp_cache_put(JSContext *ctx, JSString *p, int re_flags,
 +                                     JSString *bytecode)
 +{
@@ -306,12 +356,10 @@
 +    if (!JS_IsException(bc))
 +        sandbox_regexp_cache_put(ctx, p, re_flags, JS_VALUE_GET_STRING(bc));
 +    return bc;
-+}
-+
+ }
+ 
  /* create a RegExp object from a string containing the RegExp bytecode
-    and the source pattern */
- static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
-@@ -46030,7 +46204,7 @@
+@@ -46030,7 +46240,7 @@
                  goto fail;
          }
      }
@@ -320,7 +368,7 @@
      if (JS_IsException(bc))
          goto fail;
      JS_FreeValue(ctx, flags);
-@@ -46068,7 +46242,7 @@
+@@ -46068,7 +46278,7 @@
              pattern = JS_ToString(ctx, pattern1);
          if (JS_IsException(pattern))
              goto fail;
@@ -329,7 +377,7 @@
          if (JS_IsException(bc))
              goto fail;
      }
-@@ -46175,16 +46349,145 @@
+@@ -46175,15 +46385,144 @@
  
      flags = lre_get_flags(str8(re->bytecode));
      return js_bool(flags & mask);
@@ -410,8 +458,8 @@
 +        return JS_EXCEPTION;
 +    }
 +    return obj;
- }
- 
++}
++
 +/* Регулярка без собственных свойств, кроме lastIndex, и прямо под
 + * RegExp.prototype. */
 +static JSRegExp *sandbox_regexp_bare(JSContext *ctx, JSValueConst obj)
@@ -451,8 +499,8 @@
 +            return NULL;
 +    }
 +    return re;
-+}
-+
+ }
+ 
  static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
  {
      char str[8], *p = str;
@@ -461,7 +509,7 @@
  
      if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
          return JS_ThrowTypeErrorNotAnObject(ctx);
- 
++
 +    re = sandbox_regexp_plain_flags(ctx, this_val);
 +    if (re) {
 +        int i, re_flags = lre_get_flags(str8(re->bytecode));
@@ -471,11 +519,10 @@
 +        }
 +        goto done;
 +    }
-+
+ 
      res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "hasIndices"));
      if (res < 0)
-         goto exception;
-@@ -46225,6 +46528,7 @@
+@@ -46225,6 +46564,7 @@
          goto exception;
      if (res)
          *p++ = 'y';
@@ -483,7 +530,7 @@
      if (p == str)
          return js_empty_string(ctx->rt);
      return js_new_string8_len(ctx, str, p - str);
-@@ -46331,9 +46635,13 @@
+@@ -46331,9 +46671,13 @@
      return string_buffer_end(b);
  }
  
@@ -497,7 +544,7 @@
      JSRegExp *re = js_get_regexp(ctx, this_val, true);
      JSString *str;
      JSValue t, ret, str_val, obj, val, groups;
-@@ -46369,7 +46677,8 @@
+@@ -46369,7 +46713,8 @@
      }
      str = JS_VALUE_GET_STRING(str_val);
      capture_count = lre_get_capture_count(re_bytecode);
@@ -507,7 +554,7 @@
          capture = js_malloc(ctx, sizeof(capture[0]) * capture_count * 2);
          if (!capture)
              goto fail;
-@@ -46405,9 +46714,10 @@
+@@ -46405,9 +46750,10 @@
                                 js_int32((capture[1] - str_buf) >> shift)) < 0)
                  goto fail;
          }
@@ -519,28 +566,24 @@
          prop_flags = JS_PROP_C_W_E | JS_PROP_THROW;
          group_name_ptr = lre_get_groupnames(re_bytecode);
          if (group_name_ptr) {
-@@ -46491,23 +46801,15 @@
+@@ -46491,24 +46837,16 @@
                  }
              }
  
 -            if (JS_DefinePropertyValueUint32(ctx, obj, i, val, prop_flags) < 0)
 -                goto fail;
-+            res->u.array.u.values[i] = val;
-+            res->u.array.count = i + 1;
-         }
- 
+-        }
+-
 -        t = groups, groups = JS_UNDEFINED;
 -        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_groups,
 -                                   t, prop_flags) < 0) {
 -            goto fail;
--        }
--
++            res->u.array.u.values[i] = val;
++            res->u.array.count = i + 1;
+         }
+ 
 -        t = js_int32((capture[0] - str_buf) >> shift);
 -        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_index, t, prop_flags) < 0)
--            goto fail;
--
--        t = str_val, str_val = JS_UNDEFINED;
--        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_input, t, prop_flags) < 0)
 -            goto fail;
 +        /* length, groups, index, input: sandbox_regexp_init_result_shape */
 +        res->prop[0].u.value = js_int32(capture_count);
@@ -548,9 +591,14 @@
 +        res->prop[2].u.value = js_int32((capture[0] - str_buf) >> shift);
 +        res->prop[3].u.value = str_val, str_val = JS_UNDEFINED;
  
+-        t = str_val, str_val = JS_UNDEFINED;
+-        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_input, t, prop_flags) < 0)
+-            goto fail;
+-
          if (!JS_IsUndefined(indices)) {
              t = indices_groups, indices_groups = JS_UNDEFINED;
-@@ -46530,7 +46832,8 @@
+             if (JS_DefinePropertyValue(ctx, indices, JS_ATOM_groups,
+@@ -46530,7 +46868,8 @@
      JS_FreeValue(ctx, str_val);
      JS_FreeValue(ctx, groups);
      JS_FreeValue(ctx, obj);
@@ -560,7 +608,7 @@
      return ret;
  }
  
-@@ -46634,6 +46937,151 @@
+@@ -46634,6 +46973,151 @@
      return JS_EXCEPTION;
  }
  
@@ -712,7 +760,7 @@
  static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
  {
      JSValue method, ret;
-@@ -47246,6 +47694,7 @@
+@@ -47246,6 +47730,7 @@
      JSString *strp;
      uint32_t lim, size, p, q;
      int unicodeMatching;
@@ -720,20 +768,20 @@
      int64_t lengthA, e, numberOfCaptures, i;
  
      if (!JS_IsObject(rx))
-@@ -47300,6 +47749,12 @@
+@@ -47298,6 +47783,12 @@
+             goto exception;
+         if (JS_IsNull(z))
              goto add_tail;
-         goto done;
-     }
++        goto done;
++    }
 +    re = sandbox_regexp_plain_exec(ctx, splitter);
 +    if (re && (lre_get_flags(str8(re->bytecode)) & LRE_FLAG_STICKY)) {
 +        if (sandbox_regexp_split(ctx, re, strp, A, lim, unicodeMatching))
 +            goto exception;
-+        goto done;
-+    }
+         goto done;
+     }
      while (q < size) {
-         if (JS_SetProperty(ctx, splitter, JS_ATOM_lastIndex, js_int32(q)) < 0)
-             goto exception;
-@@ -47413,6 +47868,7 @@
+@@ -47413,6 +47904,7 @@
      ctx->class_proto[JS_CLASS_REGEXP] = JS_NewObject(ctx);
      JS_SetPropertyFunctionList(ctx, ctx->class_proto[JS_CLASS_REGEXP], js_regexp_proto_funcs,
                                 countof(js_regexp_proto_funcs));

@@ -73,6 +73,7 @@ var nativeScans = []struct{ name, setup, op string }{
 	{"regexp split by every character", missingInLong, `for (;;) s.split(/a/, 4e6).length = 0`},
 	{"regexp greedy repeat", missingInLong, `for (;;) /^a+b$/.test(s)`},
 	{"regexp quadratic repeat", missingInLong, `/a+b/.test(s)`},
+	{"normalize of a normalized string", `const s = "я".repeat(2e7);`, `for (;;) s.normalize()`},
 	{"throw in a long function", `const f = new Function("a", "if (a) {" + "a.b;\n".repeat(150000) + "} for (;;) try { null.x } catch {}");`, `f(0)`},
 }
 
