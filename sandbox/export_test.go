@@ -64,3 +64,27 @@ func WithInterruptAt(r Request, n uint64) Request {
 
 // LastPolls — сколько раз гость спрашивал хост о сроке в последнем запуске.
 func LastPolls(e *Engine) uint64 { return e.lastPolls.Load() }
+
+// CacheStats — состояние кэша байткода: записи, их размер и число компиляций.
+func CacheStats(e *Engine) (entries, bytes int, compiled int64) {
+	e.cache.mu.Lock()
+	defer e.cache.mu.Unlock()
+	return e.cache.order.Len(), e.cache.used, e.cache.compiled.Load()
+}
+
+// CachedBytecode — байткод запроса в кэше; ok — запись есть (пустой байткод —
+// запомненный отказ).
+func CachedBytecode(e *Engine, r Request) (code []byte, ok bool) {
+	p, err := e.prepare(r)
+	if err != nil {
+		return nil, false
+	}
+	bc, ok := e.cache.get(newCacheKey(p))
+	return bc.code, ok
+}
+
+// LastFromBytecode — последний запуск загрузил скрипт из байткода.
+func LastFromBytecode(e *Engine) bool { return e.lastFromCode.Load() }
+
+// IdleInstances — сколько экземпляров простаивает в пуле.
+func IdleInstances(e *Engine) int { return len(e.pool) }

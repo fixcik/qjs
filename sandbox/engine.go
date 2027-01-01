@@ -63,6 +63,14 @@ type Options struct {
 	// Без него Run возвращается, только когда гость сам дошёл до опроса срока
 	// (docs/sandbox-spec.md, «Возврат Run»).
 	CloseOnContextDone bool
+
+	// BytecodeCacheBytes включает кэш скомпилированных скриптов и ограничивает
+	// его память. Повторный запуск того же текста загружает байткод вместо
+	// компиляции; экземпляр, рантайм и контекст остаются новыми, исходы и
+	// Usage — прежними. Первый запуск текста дороже: он компилируется на
+	// отдельном чистом экземпляре (docs/bytecode-cache.md). 0 (по умолчанию)
+	// и отрицательное значение — без кэша.
+	BytecodeCacheBytes int
 }
 
 const (
@@ -83,7 +91,8 @@ type Engine struct {
 	rt        wazero.Runtime
 	module    wazero.CompiledModule
 	pool      chan *instance
-	minMemory uint64 // MinMemory; тесты снимают её, чтобы проверить C ниже границы
+	cache     *bytecodeCache // nil — выключен
+	minMemory uint64         // MinMemory; тесты снимают её, чтобы проверить C ниже границы
 	maxMemory uint64
 
 	created        atomic.Int64
@@ -91,6 +100,7 @@ type Engine struct {
 	lastStartPages atomic.Uint32
 	lastAllocPolls atomic.Uint32
 	lastPolls      atomic.Uint64
+	lastFromCode   atomic.Bool
 }
 
 // NewEngine компилирует qjs.wasm. Компиляция — самая дорогая часть
@@ -119,7 +129,12 @@ func NewEngine(ctx context.Context, opts Options) (*Engine, error) {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("sandbox: compile qjs.wasm: %w", err)
 	}
+	var cache *bytecodeCache
+	if opts.BytecodeCacheBytes > 0 {
+		cache = newBytecodeCache(opts.BytecodeCacheBytes)
+	}
 	return &Engine{
+		cache:     cache,
 		rt:        rt,
 		module:    cm,
 		pool:      make(chan *instance, opts.PoolSize),
@@ -165,6 +180,10 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	if ctx.Err() != nil {
 		return cancelled(ctx)
 	}
+	code, spent, polls, err := e.bytecode(ctx, p, req.interruptAt)
+	if err != nil {
+		return Result{}, err
+	}
 	inst, err := e.acquire(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -176,9 +195,9 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	e.lastStartPages.Store(inst.mod.Memory().Size() / wasmPageSize)
 
-	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now()}
+	st := &runState{ctx: ctx, req: &req, limits: p.limits, start: time.Now().Add(-spent), polls: polls}
 	inst.state = st
-	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), p, req.Seed)
+	status, err := inst.run(context.WithValue(ctx, stateKey{}, st), p, code, req.Seed)
 	st.usage.Duration = time.Since(st.start)
 	st.usage.JSDuration = st.usage.Duration - st.usage.BridgeDuration
 	inst.state = nil
@@ -195,6 +214,7 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	e.lastLeaked.Store(inst.leaked)
 	e.lastAllocPolls.Store(inst.allocPolls)
+	e.lastFromCode.Store(inst.fromCode)
 	if inst.leaked != 0 || inst.flags != 0 {
 		// Рантайм освободился не целиком, или запуск упёрся в предел,
 		// срок или обрыв: пути отказа в C проверены хуже обычных, поэтому
@@ -276,6 +296,10 @@ func (e *Engine) acquire(ctx context.Context) (*instance, error) {
 		return inst, nil
 	default:
 	}
+	return e.newInstance(ctx)
+}
+
+func (e *Engine) newInstance(ctx context.Context) (*instance, error) {
 	inst, err := newInstance(ctx, e.rt, e.module)
 	if err != nil {
 		return nil, err
@@ -302,11 +326,13 @@ type instance struct {
 	leak    api.Function
 	polls   api.Function
 	flagsFn api.Function
+	codeFn  api.Function
 	state   *runState
 
 	leaked     uint64
 	allocPolls uint32
 	flags      uint32 // sb_flags последнего запуска
+	fromCode   bool   // последний запуск загрузил скрипт из байткода
 }
 
 func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModule) (*instance, error) {
@@ -326,6 +352,7 @@ func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModul
 	inst.leak = mod.ExportedFunction("sb_leaked")
 	inst.polls = mod.ExportedFunction("sb_alloc_polls")
 	inst.flagsFn = mod.ExportedFunction("sb_flags")
+	inst.codeFn = mod.ExportedFunction("sb_from_bytecode")
 	return inst, nil
 }
 
@@ -350,12 +377,12 @@ func (i *instance) put(ctx context.Context, b []byte) (uint32, error) {
 	return ptr, nil
 }
 
-func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, error) {
+func (i *instance) run(ctx context.Context, p prepared, code bytecode, seed uint64) (int32, error) {
 	// Буферы запроса копируются до запуска. Контекст копирования не
 	// отменяется вместе с запуском, чтобы отмена не оборвала служебные вызовы.
 	bg := context.WithoutCancel(ctx)
-	var ptrs [3]uint32
-	for n, b := range [][]byte{p.source, p.input, p.tools} {
+	var ptrs [4]uint32
+	for n, b := range [][]byte{p.source, p.input, p.tools, code.code} {
 		ptr, err := i.put(bg, b)
 		if err != nil {
 			return 0, err
@@ -366,6 +393,7 @@ func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, err
 		uint64(ptrs[0]), uint64(len(p.source)),
 		uint64(ptrs[1]), uint64(len(p.input)),
 		uint64(ptrs[2]), uint64(len(p.tools)),
+		uint64(ptrs[3]), uint64(len(code.code)), uint64(code.grow),
 		p.limits.Memory, uint64(p.limits.StackBytes), seed)
 	i.flags = 0
 	if r, ferr := i.flagsFn.Call(bg); ferr == nil {
@@ -387,6 +415,9 @@ func (i *instance) run(ctx context.Context, p prepared, seed uint64) (int32, err
 	}
 	if r, err := i.polls.Call(bg); err == nil {
 		i.allocPolls = uint32(r[0])
+	}
+	if r, err := i.codeFn.Call(bg); err == nil {
+		i.fromCode = r[0] != 0
 	}
 	return int32(res[0]), nil
 }

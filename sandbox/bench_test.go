@@ -3,6 +3,7 @@ package sandbox_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -186,6 +187,54 @@ func BenchmarkPolledBuiltins(b *testing.B) {
 			for b.Loop() {
 				if _, err := testEngine.Run(ctx, sandbox.Request{Source: c.src, Limits: sandbox.Limits{Timeout: time.Minute, Memory: 112 << 20}}); err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// benchScript — скрипт около 17 КиБ: 38 функций со своими регулярными
+// выражениями, шаблонами и замыканиями; исполняется каждая, на коротком входе.
+func benchScript() string {
+	var b strings.Builder
+	b.WriteString("const out = [];\n")
+	for i := range 38 {
+		fmt.Fprintf(&b, `// Разбор поля %[1]d.
+function field%[1]d(text, opts = {}) {
+  const head = /^\s*(?<key>[a-zа-я_]+%[1]d)\s*[:=]\s*(?<value>.+?)\s*$/iu;
+  const m = head.exec(text);
+  if (!m) return { key: null, error: `+"`field %[1]d: no match in ${text.length} chars`"+` };
+  const parts = m.groups.value.split(/[,;]\s*/).map((p) => p.trim());
+  return { key: m.groups.key, parts, wide: parts.some((p) => p.length > (opts.max ?? 80)) };
+}
+out.push(field%[1]d(input.text));
+`, i)
+	}
+	b.WriteString("out.filter((r) => r.key).length\n")
+	return b.String()
+}
+
+// Кэш байткода: off — без него, miss — первый запуск текста, hit — повторный.
+func BenchmarkBytecodeCache(b *testing.B) {
+	ctx := context.Background()
+	src := benchScript()
+	input := json.RawMessage(`{"text":"name7: alpha, beta; gamma"}`)
+	for _, c := range []struct {
+		name   string
+		cache  int
+		unique bool
+	}{{"off", 0, false}, {"miss", 64 << 20, true}, {"hit", 64 << 20, false}} {
+		b.Run(c.name, func(b *testing.B) {
+			e := newTestEngine(b, sandbox.Options{BytecodeCacheBytes: c.cache})
+			b.SetBytes(int64(len(src)))
+			for i := 0; b.Loop(); i++ {
+				s := src
+				if c.unique {
+					s = fmt.Sprintf("%s// %d", src, i)
+				}
+				res, err := e.Run(ctx, sandbox.Request{Source: s, Input: input, Limits: sandbox.Limits{Timeout: time.Minute}})
+				if err != nil || string(res.Value) != "0" && string(res.Value) != "1" {
+					b.Fatalf("%s %v", res.Value, err)
 				}
 			}
 		})

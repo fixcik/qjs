@@ -74,6 +74,7 @@ typedef struct {
     int aborted;
     int timed_out;
     int teardown; /* построение контекста или освобождение рантайма: без пределов */
+    int from_bytecode; /* скрипт загружен из байткода, а не скомпилирован */
     uint32_t allocs_since_poll;
     uint32_t alloc_polls; /* сколько раз аллокатор спрашивал хост о сроке */
     size_t bytes_since_poll;
@@ -667,10 +668,57 @@ static int finish_value(JSContext *ctx, JSValue v)
     return ST_OK;
 }
 
-static int run(JSContext *ctx, const char *src, size_t src_len)
+static JSValue compile(JSContext *ctx, const char *src, size_t src_len)
 {
-    JSValue fn = JS_Eval(ctx, src, src_len, "<script>",
-                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    return JS_Eval(ctx, src, src_len, "<script>",
+                   JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+}
+
+/* Скомпилированный скрипт, снятый sb_serialize. grow — прирост памяти
+ * рантайма, которого стоила бы компиляция текста. */
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    size_t grow;
+} Bytecode;
+
+/* Запас к приросту: таблица атомов, выросшая от ключей input, при компиляции
+ * удваивается, а распределитель округляет размеры. */
+#define BYTECODE_MEMORY_SLACK (64u << 10)
+
+/* Поместилась бы компиляция в предел с запасом. У самого предела исход
+ * решает настоящая компиляция, а не оценка. */
+static int compile_fits(size_t grow)
+{
+    size_t left = st.limit - st.used; /* st.used <= st.limit: проверено в sb_run */
+    size_t slack = st.used / 2 + grow / 8 + BYTECODE_MEMORY_SLACK;
+    return st.limit == 0 || (left > grow && left - grow > slack);
+}
+
+/* Скрипт из байткода, а без него — из текста. Ошибку компиляции всегда
+ * сообщает JS_Eval: отказ чтения без флагов предела (стек) её не подменяет. */
+static JSValue load(JSContext *ctx, const char *src, size_t src_len, Bytecode code)
+{
+    if (code.len == 0 || !compile_fits(code.grow))
+        return compile(ctx, src, src_len);
+    size_t compile_peak = st.used + code.grow;
+    JSValue fn = JS_ReadObject(ctx, code.buf, code.len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(fn)) {
+        if (status_from_flags() >= 0)
+            return fn;
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return compile(ctx, src, src_len);
+    }
+    /* Расход памяти не зависит от того, нашёлся ли байткод. */
+    if (st.peak < compile_peak)
+        st.peak = compile_peak;
+    st.from_bytecode = 1;
+    return fn;
+}
+
+static int run(JSContext *ctx, const char *src, size_t src_len, Bytecode code)
+{
+    JSValue fn = load(ctx, src, src_len, code);
     if (JS_IsException(fn))
         return report_exception(ctx, 1);
     JSValue v = JS_EvalFunction(ctx, fn);
@@ -720,15 +768,108 @@ EXPORT("sb_leaked") uint64_t sb_leaked(void)
     return st.used;
 }
 
+/* 1 — последний запуск загрузил скрипт из байткода (для тестов). */
+EXPORT("sb_from_bytecode") uint32_t sb_from_bytecode(void)
+{
+    return st.from_bytecode;
+}
+
+/*
+ * Компиляция скрипта для кэша байткода. JS_ReadObject верит байтам на слово,
+ * поэтому хост зовёт sb_compile и sb_serialize только на новом экземпляре,
+ * который после них закрывает: код скрипта здесь не исполняется, а input и
+ * tools сюда не попадают. Рантайм живёт до закрытия экземпляра.
+ */
+static struct {
+    JSContext *ctx;
+    JSValue fn;
+    uint8_t *buf;
+    size_t len;
+    size_t grow;
+} compiled;
+
+/* Запас стека: компиляция в sb_run начинается в других кадрах C, и текст,
+ * который едва прошёл здесь, мог бы не пройти там. */
+#define COMPILE_STACK_MARGIN 4096
+
+/* 1 — скрипт скомпилирован. Причину отказа хост не узнаёт: её сообщит
+ * обычный запуск по тексту. */
+EXPORT("sb_compile") int32_t sb_compile(const char *src, uint32_t src_len,
+                                        uint64_t mem_limit, uint32_t stack_size)
+{
+    memset(&st, 0, sizeof(st));
+    st.teardown = 1;
+    JSRuntime *rt = JS_NewRuntime2(&sb_malloc_funcs, NULL);
+    if (!rt)
+        return 0;
+    JS_UpdateStackTop(rt);
+    JS_SetMaxStackSize(rt, stack_size - COMPILE_STACK_MARGIN);
+    JS_SetInterruptHandler(rt, interrupt_handler, NULL);
+    JSContext *ctx = new_context(rt);
+    if (!ctx)
+        return 0;
+    st.teardown = 0;
+    st.limit = mem_limit;
+    size_t base = st.peak = st.used;
+    compiled.fn = compile(ctx, src, src_len);
+    if (JS_IsException(compiled.fn) || status_from_flags() >= 0)
+        return 0;
+    compiled.grow = st.peak - base;
+    compiled.ctx = ctx;
+    return 1;
+}
+
+/* Байткод последнего sb_compile; 0 — снять не удалось. Без срока и предела:
+ * работа линейна по размеру уже скомпилированного. */
+EXPORT("sb_serialize") uint32_t sb_serialize(void)
+{
+    JSContext *ctx = compiled.ctx;
+    if (!ctx)
+        return 0;
+    JS_UpdateStackTop(JS_GetRuntime(ctx));
+    st.teardown = 1;
+    compiled.buf = JS_WriteObject(ctx, &compiled.len, compiled.fn, JS_WRITE_OBJ_BYTECODE);
+    /* JS_WriteObject замечает не каждый отказ выделения и может вернуть
+     * усечённый поток: отказ виден только по флагу аллокатора. */
+    if (!compiled.buf || status_from_flags() >= 0)
+        return 0;
+
+    /* Поток обязан читаться. Загрузка дороже компиляции не ожидается, но
+     * предел памяти запуска считается по большему из двух. */
+    JS_FreeValue(ctx, compiled.fn);
+    size_t before = st.used;
+    st.peak = before;
+    compiled.fn = JS_ReadObject(ctx, compiled.buf, compiled.len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(compiled.fn) || status_from_flags() >= 0)
+        return 0;
+    if (compiled.grow < st.peak - before)
+        compiled.grow = st.peak - before;
+    return (uint32_t)compiled.len;
+}
+
+EXPORT("sb_bytecode") const uint8_t *sb_bytecode(void)
+{
+    return compiled.buf;
+}
+
+/* Прирост памяти рантайма при компиляции: его sb_run засчитывает запуску. */
+EXPORT("sb_bytecode_grow") uint32_t sb_bytecode_grow(void)
+{
+    return (uint32_t)compiled.grow;
+}
+
 /*
  * Один запуск скрипта. Все буферы принадлежат хосту (выделены sb_alloc).
  * src и input должны заканчиваться нулевым байтом за пределами длины
  * (src[src_len] == 0): этого требуют JS_Eval и JS_ParseJSON.
  * tools — имена тулов, каждое заканчивается нулевым байтом.
+ * code — байткод этого же src от sb_serialize (code_len == 0 — его нет),
+ * code_grow — его sb_bytecode_grow.
  */
 EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
                                 const char *input, uint32_t input_len,
                                 const char *tools, uint32_t tools_len,
+                                const uint8_t *code, uint32_t code_len, uint32_t code_grow,
                                 uint64_t mem_limit, uint32_t stack_size, uint64_t seed)
 {
     memset(&st, 0, sizeof(st));
@@ -760,7 +901,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
         if (status == ST_SCRIPT)
             status = ST_INTERNAL;
     } else {
-        status = run(ctx, src, src_len);
+        status = run(ctx, src, src_len, (Bytecode){code, code_len, code_grow});
     }
     /* Освобождение рантайма не ограничиваем ни сроком, ни пределом. */
     st.teardown = 1;
