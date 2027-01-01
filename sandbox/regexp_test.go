@@ -1,6 +1,7 @@
 package sandbox_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -71,6 +72,9 @@ var regexpCases = []struct{ name, source, want string }{
 	{"shape of a result", `const m = /(?<x>b)(c)?/d.exec("abd"); [Object.keys(m), Object.getOwnPropertyNames(m), m.length, m.index, m.input, Object.getPrototypeOf(m) === Array.prototype, Array.isArray(m), {...m.groups}, m.indices, 2 in m, m[2] === undefined]`,
 		`[["0","1","2","groups","index","input","indices"],["0","1","2","length","groups","index","input","indices"],3,1,"abd",true,true,{"x":"b"},[[1,2],[1,2],null],true,true]`},
 	{"results are independent", `const a = /b/.exec("ab"), b = /b/.exec("ab"); a.index = 7; a.extra = 1; delete a.input; a.push("z"); Object.freeze(a); [b.index, "extra" in b, b.input, b.length, Object.isFrozen(b), a.length, a.index]`, `[1,false,"ab",1,false,2,7]`},
+	{"array prototype setters", `let n = 0; for (const k of [0, 1, "index", "input", "groups"]) Object.defineProperty(Array.prototype, k, {set() { n++ }, configurable: true}); const m = /(a)/.exec("a"), s = "a-b".split(/-/), g = "aa".match(/a/g); [m[0], m[1], m.index, s, g, n]`, `["a","a",0,["a","b"],["a","a"],0]`},
+
+	// Подстановки и границы.
 	{"replacement patterns", "['$', '$$', '$&', '$1', '$0', '[$`|$\\']', '$<n>'].map(r => 'xay'.replace(/(?<n>a)/, r))", "[\"x$y\",\"x$y\",\"xay\",\"xay\",\"x$0y\",\"x[x|y]y\",\"xay\"]"},
 	{"empty matches", `["ab".replace(/x*/g, "-"), "😀".replace(/(?:)/g, "-").length, "😀".replace(/(?:)/gu, "-"), "ab".match(/x*/g), "😀a".split(/(?:)/u), "😀".split(/(?:)/).length]`, `["-a-b-",5,"-😀-",["","",""],["😀","a"],2]`},
 	{"split", `["".split(/a/), "".split(/(?:)/), "abc".split(/b/, 1), "abc".split(/b/, 0), "abc".split(/b/, -1), "a1b2".split(/(\d)/), "a1b2".split(/(\d)(x)?/, 3), "abc".split(/$/), ",a,".split(/,/), "aXbxc".split(/x/i), "aab".split(/(?<=a)/), "a,b".split(/^|,/)]`,
@@ -201,6 +205,18 @@ func TestRegExpFailuresDoNotLeak(t *testing.T) {
 			wantKind(t, err, sandbox.KindMemory)
 		} else if string(res.Value) != string(full.Value) {
 			t.Fatalf("limit %d changed the result", mem)
+		}
+	}
+}
+
+// Встроенные циклы регулярок не возвращаются в интерпретатор на каждом
+// совпадении, но срок спрашивают не реже раза в несколько совпадений.
+func TestRegExpLoopsPollTheDeadline(t *testing.T) {
+	const n = 20000
+	for _, op := range []string{`s.replace(/a/g, "")`, `s.replace(/a/g, "b")`, `s.match(/a/g)`, `s.split(/a/)`, `s.replace(/a/g, () => "b")`, `[...s.matchAll(/a/g)]`} {
+		mustOK(t, sandbox.Request{Source: fmt.Sprintf(`const s = "a".repeat(%d); %s; 0`, n, op)})
+		if polls := sandbox.LastPolls(testEngine); polls < n/20 {
+			t.Errorf("%s: %d polls for %d matches", op, polls, n)
 		}
 	}
 }
