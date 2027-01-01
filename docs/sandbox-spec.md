@@ -590,7 +590,7 @@ stack overflow` и классифицируется как `script` (тест `T
    портит архив в копии кэша: подделки не запускаются, испорченный архив отвергается, а sha пересборки
    равен закоммиченному `qjs.wasm`;
 3. копирует исходники в `sandbox/build/src`, применяет патчи (`quickjs-sandbox.patch`, затем
-   `quickjs-profile.patch`), компилирует `clang --target=wasm32-wasip1 -O2`
+   `quickjs-profile.patch` и `quickjs-regexp.patch`), компилирует `clang --target=wasm32-wasip1 -O2`
    с `-ffile-prefix-map` и правками `SANDBOX_*`, линкует как reactor, прогоняет
    `wasm-opt -O3 --strip-debug --strip-producers`. `NATIVE_CALL_TICKS` закреплён в скрипте (10 000) и
    через окружение не меняется.

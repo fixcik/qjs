@@ -134,6 +134,8 @@ build() {
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-sandbox.patch")
   # Точки профилировщика — отдельным патчем поверх основного.
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-profile.patch")
+  # Ускорение регулярок (docs/regexp-speed.md).
+  (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-regexp.patch")
 
   local cc="$WASI_SDK/bin/clang"
   local cflags=(

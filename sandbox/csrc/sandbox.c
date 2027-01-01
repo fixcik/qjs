@@ -9,6 +9,7 @@
  * Модулей qjs:std, qjs:os, qjs:bjson, загрузчика модулей, таймеров, файлов
  * и сети здесь нет: контекст собирается из встроенных объектов языка вручную.
  */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +83,7 @@ typedef struct {
     uint32_t alloc_polls; /* сколько раз аллокатор спрашивал хост о сроке */
     size_t bytes_since_poll;
     uint64_t rng;
+    JSRuntime *rt; /* чей кэш сбрасывать у предела памяти */
 } RunState;
 
 static RunState st;
@@ -133,12 +135,34 @@ static void account(size_t add, size_t sub)
         st.peak = st.used;
 }
 
-static int over_limit(size_t add, size_t sub)
+/* Кэш скомпилированных регулярок в quickjs.c: это память движка, и скрипт не
+ * должен из-за неё упереться в предел. */
+bool sandbox_regexp_cache_drop(JSRuntime *rt);
+extern uint32_t sandbox_regexp_compiles;
+
+static int drop_caches(void)
 {
-    if (st.limit == 0 || st.teardown)
-        return 0;
+    return st.rt && sandbox_regexp_cache_drop(st.rt);
+}
+
+static int exceeds(size_t add, size_t sub)
+{
     /* Без переполнения: add бывает SIZE_MAX (переполненный размер массива). */
     return add > st.limit || st.used - sub > st.limit - add;
+}
+
+static int over_limit(size_t add, size_t sub)
+{
+    if (st.limit == 0 || st.teardown || !exceeds(add, sub))
+        return 0;
+    return !drop_caches() || exceeds(add, sub);
+}
+
+/* Можно ли занять size байт под кэш, не приближая скрипт к пределу. */
+#define CACHE_MEMORY_SLACK (64u << 10)
+bool sandbox_memory_spare(size_t size)
+{
+    return st.limit == 0 || !exceeds(size + CACHE_MEMORY_SLACK, 0);
 }
 
 /* Предел шагов обхода списков сборщика в quickjs.c. Каждый объект
@@ -158,6 +182,8 @@ static void *sb_js_malloc(void *opaque, size_t size)
         return NULL;
     }
     void *p = malloc(size);
+    if (!p && drop_caches())
+        p = malloc(size);
     if (!p) {
         st.oom = 1;
         return NULL;
@@ -179,6 +205,8 @@ static void *sb_js_calloc(void *opaque, size_t count, size_t size)
         return NULL;
     }
     void *p = calloc(count, size);
+    if (!p && drop_caches())
+        p = calloc(count, size);
     if (!p) {
         st.oom = 1;
         return NULL;
@@ -205,6 +233,8 @@ static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
         return NULL;
     }
     void *p = realloc(ptr, size);
+    if (!p && size != 0 && drop_caches())
+        p = realloc(ptr, size);
     if (!p && size != 0) {
         st.oom = 1;
         return NULL;
@@ -779,6 +809,12 @@ EXPORT("sb_leaked") uint64_t sb_leaked(void)
     return st.used;
 }
 
+/* Сколько шаблонов регулярок скомпилировал последний запуск (для тестов). */
+EXPORT("sb_regexp_compiles") uint32_t sb_regexp_compiles(void)
+{
+    return sandbox_regexp_compiles;
+}
+
 /* 1 — последний запуск загрузил скрипт из байткода (для тестов). */
 EXPORT("sb_from_bytecode") uint32_t sb_from_bytecode(void)
 {
@@ -890,6 +926,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
                                 uint64_t mem_limit, uint32_t stack_size, uint64_t seed)
 {
     memset(&st, 0, sizeof(st));
+    sandbox_regexp_compiles = 0;
     st.rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
     /* Рантайм и контекст строятся без предела памяти и без опроса срока:
      * JS_AddIntrinsic* не сообщают об отказе выделения и оставили бы
@@ -900,6 +937,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
     JSRuntime *rt = JS_NewRuntime2(&sb_malloc_funcs, NULL);
     if (!rt)
         return st.timed_out ? ST_INTERRUPTED : ST_MEMORY;
+    st.rt = rt;
     JS_UpdateStackTop(rt);
     JS_SetMaxStackSize(rt, stack_size);
     JS_SetInterruptHandler(rt, interrupt_handler, NULL);
@@ -926,6 +964,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
     st.teardown = 1;
     if (ctx)
         JS_FreeContext(ctx);
+    st.rt = NULL;
     JS_FreeRuntime(rt);
     sandbox_prof_phase("(teardown)");
     return status;

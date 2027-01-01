@@ -1,0 +1,413 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -246,6 +246,26 @@
+     struct JSValueLink *next;
+     JSValueConst value;
+ } JSValueLink;
++
++/* Кэш скомпилированных регулярок (docs/regexp-speed.md). Шаблон — своя копия
++ * символов, а не ссылка на строку скрипта: чужая строка может держать длинного
++ * родителя или стать атомом, а кэш чистится и изнутри аллокатора. */
++#define SANDBOX_RE_CACHE_SIZE 64
++#define SANDBOX_RE_CACHE_BYTES (128 << 10)
++
++typedef struct {
++    void *pattern; /* NULL — запись пуста */
++    JSString *bytecode;
++    uint32_t pattern_len : 31; /* в символах */
++    uint32_t is_wide_char : 1;
++    int flags;
++} SandboxRegExpEntry;
++
++typedef struct {
++    SandboxRegExpEntry entries[SANDBOX_RE_CACHE_SIZE];
++    uint32_t bytes; /* шаблоны и байткод всех записей */
++    uint32_t next;  /* какую запись занимать следующей: вытеснение по кругу */
++} SandboxRegExpCache;
+ 
+ struct JSRuntime {
+     JSMallocFunctions mf;
+@@ -279,6 +299,7 @@
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+     struct list_head string_list; /* list of JSString.link */
+ #endif
++    SandboxRegExpCache sandbox_re_cache;
+     /* stack limitation */
+     uintptr_t stack_size; /* in bytes, 0 if no limit */
+     uintptr_t stack_top;
+@@ -446,6 +467,8 @@
+    enough to call the interrupt callback often. */
+ #define JS_INTERRUPT_COUNTER_INIT 10000
+ 
++#define SANDBOX_RE_FLAG_COUNT 8
++
+ struct JSContext {
+     JSGCObjectHeader header; /* must come first */
+     JSRuntime *rt;
+@@ -461,6 +484,12 @@
+     JSValue function_ctor;
+     JSValue array_ctor;
+     JSValue regexp_ctor;
++    /* Где в RegExp.prototype лежат встроенные геттеры флагов: по ним
++     * sandbox_regexp_is_plain проверяет, что скрипт их не менял. */
++    struct {
++        JSAtom atom;
++        uint32_t index;
++    } sandbox_re_flags[SANDBOX_RE_FLAG_COUNT];
+     JSValue promise_ctor;
+     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
+     JSValue error_ctor;
+@@ -1225,6 +1254,7 @@
+ static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len);
+ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+                                  JSValueConst flags);
++bool sandbox_regexp_cache_drop(JSRuntime *rt);
+ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
+                                               JSValue pattern, JSValue bc);
+ static void gc_decref(JSRuntime *rt);
+@@ -2215,6 +2245,7 @@
+     int i;
+ 
+     rt->in_free = true;
++    sandbox_regexp_cache_drop(rt);
+     JS_FreeValueRT(rt, rt->current_exception);
+ 
+     list_for_each_safe(el, el1, &rt->job_list) {
+@@ -2642,6 +2673,8 @@
+     JS_FreeValue(ctx, ctx->promise_ctor);
+     JS_FreeValue(ctx, ctx->array_ctor);
+     JS_FreeValue(ctx, ctx->regexp_ctor);
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++)
++        JS_FreeAtom(ctx, ctx->sandbox_re_flags[i].atom);
+     JS_FreeValue(ctx, ctx->function_ctor);
+     JS_FreeValue(ctx, ctx->function_proto);
+ 
+@@ -45819,23 +45852,21 @@
+     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->pattern));
+ }
+ 
+-/* create a string containing the RegExp bytecode */
+-static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+-                                 JSValueConst flags)
++extern uint32_t sandbox_regexp_compiles;
++extern bool sandbox_memory_spare(size_t size);
++
++/* Разбор строки флагов; -1 — исключение. */
++static int js_regexp_parse_flags(JSContext *ctx, JSValueConst flags)
+ {
+     const char *str;
+     int re_flags, mask;
+-    uint8_t *re_bytecode_buf;
+     size_t i, len;
+-    int re_bytecode_len;
+-    JSValue ret;
+-    char error_msg[64];
+ 
+     re_flags = 0;
+     if (!JS_IsUndefined(flags)) {
+         str = JS_ToCStringLen(ctx, &len, flags);
+         if (!str)
+-            return JS_EXCEPTION;
++            return -1;
+         /* XXX: re_flags = LRE_FLAG_OCTAL unless strict mode? */
+         for (i = 0; i < len; i++) {
+             switch(str[i]) {
+@@ -45869,7 +45900,8 @@
+             if ((re_flags & mask) != 0) {
+             bad_flags:
+                 JS_FreeCString(ctx, str);
+-                return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++                JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++                return -1;
+             }
+             re_flags |= mask;
+         }
+@@ -45877,9 +45909,25 @@
+     }
+ 
+     if (re_flags & LRE_FLAG_UNICODE)
+-        if (re_flags & LRE_FLAG_UNICODE_SETS)
+-            return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++        if (re_flags & LRE_FLAG_UNICODE_SETS) {
++            JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++            return -1;
++        }
++    return re_flags;
++}
+ 
++/* create a string containing the RegExp bytecode */
++static JSValue js_compile_regexp_flags(JSContext *ctx, JSValueConst pattern,
++                                       int re_flags)
++{
++    const char *str;
++    uint8_t *re_bytecode_buf;
++    size_t len;
++    int re_bytecode_len;
++    JSValue ret;
++    char error_msg[64];
++
++    sandbox_regexp_compiles++;
+     str = JS_ToCStringLen2(ctx, &len, pattern, !(re_flags & LRE_FLAG_UNICODE));
+     if (!str)
+         return JS_EXCEPTION;
+@@ -45902,8 +45950,130 @@
+     ret = js_new_string8_len(ctx, (char *)re_bytecode_buf, re_bytecode_len);
+     js_free(ctx, re_bytecode_buf);
+     return ret;
++}
++
++/* Компиляция литерала при разборе скрипта: мимо кэша, чтобы расход памяти не
++ * зависел от того, разобран скрипт или загружен из байткода. */
++static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
++                                 JSValueConst flags)
++{
++    int re_flags = js_regexp_parse_flags(ctx, flags);
++    if (re_flags < 0)
++        return JS_EXCEPTION;
++    return js_compile_regexp_flags(ctx, pattern, re_flags);
++}
++
++/* Сколько раз за запуск компилировался шаблон (для тестов). */
++uint32_t sandbox_regexp_compiles;
++
++static uint32_t sandbox_regexp_entry_bytes(const SandboxRegExpEntry *e)
++{
++    return (e->pattern_len << e->is_wide_char) + e->bytecode->len;
++}
++
++static void sandbox_regexp_entry_free(JSRuntime *rt, SandboxRegExpEntry *e)
++{
++    SandboxRegExpEntry old = *e;
++
++    if (!old.pattern)
++        return;
++    rt->sandbox_re_cache.bytes -= sandbox_regexp_entry_bytes(&old);
++    e->pattern = NULL;
++    js_free_rt(rt, old.pattern);
++    JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, old.bytecode));
++}
++
++/* Отдаёт память кэша; false — кэш пуст. Зовётся и аллокатором у предела
++ * памяти, поэтому здесь освобождаются только строки, которых скрипт не видит:
++ * они не бывают атомами и не держат других объектов. */
++bool sandbox_regexp_cache_drop(JSRuntime *rt)
++{
++    SandboxRegExpCache *c = &rt->sandbox_re_cache;
++    int i;
++
++    if (c->bytes == 0)
++        return false;
++    for(i = 0; i < SANDBOX_RE_CACHE_SIZE; i++)
++        sandbox_regexp_entry_free(rt, &c->entries[i]);
++    return true;
++}
++
++static JSValue sandbox_regexp_cache_get(JSContext *ctx, JSString *p, int re_flags)
++{
++    SandboxRegExpCache *c = &ctx->rt->sandbox_re_cache;
++    int i;
++
++    for(i = 0; i < SANDBOX_RE_CACHE_SIZE; i++) {
++        SandboxRegExpEntry *e = &c->entries[i];
++        if (e->pattern && e->flags == re_flags && e->pattern_len == p->len &&
++            e->is_wide_char == p->is_wide_char &&
++            !memcmp(e->pattern, strv(p), (size_t)p->len << p->is_wide_char))
++            return js_dup(JS_MKPTR(JS_TAG_STRING, e->bytecode));
++    }
++    return JS_UNDEFINED;
++}
++
++static void sandbox_regexp_cache_put(JSContext *ctx, JSString *p, int re_flags,
++                                     JSString *bytecode)
++{
++    JSRuntime *rt = ctx->rt;
++    SandboxRegExpCache *c = &rt->sandbox_re_cache;
++    SandboxRegExpEntry *e;
++    size_t size = (size_t)p->len << p->is_wide_char;
++    uint32_t bytes;
++    void *pattern;
++
++    /* Одна большая регулярка не вытесняет остальные. */
++    if (size > SANDBOX_RE_CACHE_BYTES / 4 ||
++        size + bytecode->len > SANDBOX_RE_CACHE_BYTES / 4)
++        return;
++    bytes = size + bytecode->len;
++    /* Копия не должна стать причиной отказа по памяти. */
++    if (!sandbox_memory_spare(size))
++        return;
++    pattern = js_malloc_rt(rt, size + 1); /* + 1: у пустого шаблона тоже есть копия */
++    if (!pattern)
++        return;
++    memcpy(pattern, strv(p), size);
++    do {
++        e = &c->entries[c->next];
++        c->next = (c->next + 1) % SANDBOX_RE_CACHE_SIZE;
++        sandbox_regexp_entry_free(rt, e);
++    } while (c->bytes + bytes > SANDBOX_RE_CACHE_BYTES);
++    e->pattern = pattern;
++    e->pattern_len = p->len;
++    e->is_wide_char = p->is_wide_char;
++    e->flags = re_flags;
++    e->bytecode = bytecode;
++    bytecode->header.ref_count++;
++    c->bytes += bytes;
+ }
+ 
++/* Байткод для шаблона и флагов: из самой регулярки re (может быть NULL), если
++ * она с теми же шаблоном и флагами, из кэша или компиляцией. */
++static JSValue sandbox_regexp_bytecode(JSContext *ctx, const JSRegExp *re,
++                                       JSValueConst pattern, JSValueConst flags)
++{
++    JSString *p = JS_VALUE_GET_STRING(pattern);
++    int re_flags = js_regexp_parse_flags(ctx, flags);
++    JSValue bc;
++
++    if (re_flags < 0)
++        return JS_EXCEPTION;
++    /* Разбор flags мог позвать код скрипта, а тот — re.compile(): сверяем
++     * текущее содержимое re. */
++    if (re && re->pattern == p &&
++        (lre_get_flags(str8(re->bytecode)) & ~LRE_FLAG_NAMED_GROUPS) == re_flags)
++        return js_dup(JS_MKPTR(JS_TAG_STRING, re->bytecode));
++    bc = sandbox_regexp_cache_get(ctx, p, re_flags);
++    if (!JS_IsUndefined(bc))
++        return bc;
++    bc = js_compile_regexp_flags(ctx, pattern, re_flags);
++    if (!JS_IsException(bc))
++        sandbox_regexp_cache_put(ctx, p, re_flags, JS_VALUE_GET_STRING(bc));
++    return bc;
++}
++
+ /* create a RegExp object from a string containing the RegExp bytecode
+    and the source pattern */
+ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
+@@ -46030,7 +46200,7 @@
+                 goto fail;
+         }
+     }
+-    bc = js_compile_regexp(ctx, pattern, flags);
++    bc = sandbox_regexp_bytecode(ctx, re, pattern, flags);
+     if (JS_IsException(bc))
+         goto fail;
+     JS_FreeValue(ctx, flags);
+@@ -46068,7 +46238,7 @@
+             pattern = JS_ToString(ctx, pattern1);
+         if (JS_IsException(pattern))
+             goto fail;
+-        bc = js_compile_regexp(ctx, pattern, flags1);
++        bc = sandbox_regexp_bytecode(ctx, NULL, pattern, flags1);
+         if (JS_IsException(bc))
+             goto fail;
+     }
+@@ -46177,13 +46347,95 @@
+     return js_bool(flags & mask);
+ }
+ 
++/* Порядок — порядок букв в flags и порядок чтения свойств по спецификации. */
++static const struct {
++    char letter;
++    uint16_t mask;
++    const char *name;
++} sandbox_re_flag_info[SANDBOX_RE_FLAG_COUNT] = {
++    { 'd', LRE_FLAG_INDICES, "hasIndices" },
++    { 'g', LRE_FLAG_GLOBAL, "global" },
++    { 'i', LRE_FLAG_IGNORECASE, "ignoreCase" },
++    { 'm', LRE_FLAG_MULTILINE, "multiline" },
++    { 's', LRE_FLAG_DOTALL, "dotAll" },
++    { 'u', LRE_FLAG_UNICODE, "unicode" },
++    { 'v', LRE_FLAG_UNICODE_SETS, "unicodeSets" },
++    { 'y', LRE_FLAG_STICKY, "sticky" },
++};
++
++/* Запоминает места геттеров флагов в только что построенном прототипе. */
++static void sandbox_regexp_init_flags(JSContext *ctx)
++{
++    JSObject *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]);
++    int i;
++
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++        JSAtom atom = JS_NewAtom(ctx, sandbox_re_flag_info[i].name);
++        JSShapeProperty *prs = find_own_property1(proto, atom);
++        ctx->sandbox_re_flags[i].atom = atom;
++        ctx->sandbox_re_flags[i].index = prs - get_shape_prop(proto->shape);
++    }
++}
++
++/* Регулярка без собственных свойств, кроме lastIndex, и прямо под
++ * RegExp.prototype. */
++static JSRegExp *sandbox_regexp_bare(JSContext *ctx, JSValueConst obj)
++{
++    JSObject *p = JS_VALUE_GET_OBJ(obj);
++
++    if (p->class_id != JS_CLASS_REGEXP || p->shape->prop_count != 1 ||
++        p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]))
++        return NULL;
++    return &p->u.regexp;
++}
++
++/* Чтение флагов obj не зовёт код скрипта и вернёт то, что записано в
++ * байткоде: сама регулярка и все геттеры флагов в прототипе нетронуты. */
++static JSRegExp *sandbox_regexp_plain_flags(JSContext *ctx, JSValueConst obj)
++{
++    JSRegExp *re = sandbox_regexp_bare(ctx, obj);
++    JSObject *proto;
++    int i;
++
++    if (!re)
++        return NULL;
++    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]);
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++        uint32_t index = ctx->sandbox_re_flags[i].index;
++        JSShapeProperty *prs = &get_shape_prop(proto->shape)[index];
++        JSObject *getter;
++        /* Удалённые свойства со временем вычищаются, и места сдвигаются. */
++        if (index >= proto->shape->prop_count ||
++            prs->atom != ctx->sandbox_re_flags[i].atom ||
++            (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
++            return NULL;
++        getter = proto->prop[index].u.getset.getter;
++        if (!getter || getter->class_id != JS_CLASS_C_FUNCTION ||
++            getter->u.cfunc.c_function.getter_magic != js_regexp_get_flag ||
++            getter->u.cfunc.magic != sandbox_re_flag_info[i].mask)
++            return NULL;
++    }
++    return re;
++}
++
+ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
+ {
+     char str[8], *p = str;
+     int res;
++    JSRegExp *re;
+ 
+     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
+         return JS_ThrowTypeErrorNotAnObject(ctx);
++
++    re = sandbox_regexp_plain_flags(ctx, this_val);
++    if (re) {
++        int i, re_flags = lre_get_flags(str8(re->bytecode));
++        for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++            if (re_flags & sandbox_re_flag_info[i].mask)
++                *p++ = sandbox_re_flag_info[i].letter;
++        }
++        goto done;
++    }
+ 
+     res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "hasIndices"));
+     if (res < 0)
+@@ -46225,6 +46477,7 @@
+         goto exception;
+     if (res)
+         *p++ = 'y';
++ done:
+     if (p == str)
+         return js_empty_string(ctx->rt);
+     return js_new_string8_len(ctx, str, p - str);
+@@ -47413,6 +47666,7 @@
+     ctx->class_proto[JS_CLASS_REGEXP] = JS_NewObject(ctx);
+     JS_SetPropertyFunctionList(ctx, ctx->class_proto[JS_CLASS_REGEXP], js_regexp_proto_funcs,
+                                countof(js_regexp_proto_funcs));
++    sandbox_regexp_init_flags(ctx);
+     obj = JS_NewGlobalCConstructor(ctx, "RegExp", js_regexp_constructor, 2,
+                                    ctx->class_proto[JS_CLASS_REGEXP]);
+     ctx->regexp_ctor = js_dup(obj);
