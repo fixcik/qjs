@@ -64,7 +64,8 @@ type runState struct {
 
 	abort *Error // превышение предела моста
 	usage Usage
-	polls uint64 // опросы срока за запуск (для Request.interruptAt)
+	polls uint64    // опросы срока за запуск (для Request.interruptAt)
+	prof  *profiler // nil — запуск без профиля
 }
 
 func stateFrom(ctx context.Context) *runState {
@@ -79,6 +80,7 @@ func instantiateHostModules(ctx context.Context, rt wazero.Runtime) error {
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostCall), []api.ValueType{i32, i32, i32, i32, i32}, []api.ValueType{i32}).Export("call")
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostTake), []api.ValueType{i32}, nil).Export("take")
 	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostOutput), []api.ValueType{i32, i32, i32}, nil).Export("output")
+	b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(hostProfile), []api.ValueType{i32, i32}, nil).Export("profile")
 	if _, err := b.Instantiate(ctx); err != nil {
 		return fmt.Errorf("sandbox: host module: %w", err)
 	}
@@ -355,7 +357,7 @@ func (st *runState) log(line []byte) {
 // result собирает Result по коду sb_run. Порядок причин: отмена контекста
 // вызывающего, обрыв от хоста, затем код sb_run.
 func (st *runState) result(status int32) (Result, error) {
-	res := Result{Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage}
+	res := Result{Logs: st.logs, LogsTruncated: st.logsTruncated, Usage: st.usage, Profile: st.profile()}
 	var e *Error
 	switch {
 	case status != stOK && st.ctx.Err() != nil:

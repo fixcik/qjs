@@ -72,6 +72,9 @@ _ = res.Usage // JSDuration, BridgeDuration, PeakMemoryBytes, BridgeCalls
   с перезапуском процесса (`docs/sandbox-spec.md`, «Возврат `Run`»).
 - `Error.Trapped` — исход определён по флагам после ловушки wasm (недосмотренный путь отказа в C);
   экземпляр уже закрыт, такие исходы стоит считать отдельно.
+- `Request.Profile` — профиль времени JS в `Result.Profile`, только для разработки
+  ([`docs/sandbox-profiler.md`](../docs/sandbox-profiler.md)). Без программирования:
+  `go run ./cmd/qjsprofile script.js inputs.jsonl`.
 - `Request.Now` — от 1970 до 2262 года, иначе `Run` возвращает ошибку запроса.
 
 ### Рекомендуемый режим
@@ -105,7 +108,7 @@ make -C sandbox check-build
 ```
 
 Скрипт берёт QuickJS-ng из подмодуля `qjswasm/quickjs` (закреплённый коммит), применяет
-`csrc/quickjs-sandbox.patch`, собирает с `csrc/sandbox.c` закреплёнными wasi-sdk 34.0 и binaryen 133.
+`csrc/quickjs-sandbox.patch` и `csrc/quickjs-profile.patch`, собирает с `csrc/sandbox.c` закреплёнными wasi-sdk 34.0 и binaryen 133.
 Архивы инструментов кэшируются в `.toolchain/cache` в корне репозитория (скачиваются без прав
 администратора); на каждой сборке их sha256 сверяется заново, и инструменты распаковываются в чистую
 `sandbox/build/toolchain`. `make -C sandbox check-build` проверяет, что подложенный `clang` не

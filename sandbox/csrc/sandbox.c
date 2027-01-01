@@ -82,6 +82,10 @@ typedef struct {
 
 static RunState st;
 
+/* Профилировщик (profile.h): флаг такта и отсчёт в конце этапа вне JS. */
+extern volatile uint32_t sandbox_prof_tick;
+void sandbox_prof_phase(const char *name);
+
 /*
  * Обработчик прерываний QuickJS зовётся только из интерпретатора и движка
  * регулярных выражений. Встроенные функции на C (JSON.stringify, join,
@@ -671,6 +675,7 @@ static int run(JSContext *ctx, const char *src, size_t src_len)
 {
     JSValue fn = JS_Eval(ctx, src, src_len, "<script>",
                          JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    sandbox_prof_phase("(compile)");
     if (JS_IsException(fn))
         return report_exception(ctx, 1);
     JSValue v = JS_EvalFunction(ctx, fn);
@@ -680,7 +685,9 @@ static int run(JSContext *ctx, const char *src, size_t src_len)
         JS_FreeValue(ctx, v);
         return report_exception(ctx, 0);
     }
-    return finish_value(ctx, v);
+    int status = finish_value(ctx, v);
+    sandbox_prof_phase("(result)");
+    return status;
 }
 
 EXPORT("sb_alloc") void *sb_alloc(uint32_t size)
@@ -720,6 +727,12 @@ EXPORT("sb_leaked") uint64_t sb_leaked(void)
     return st.used;
 }
 
+/* Адрес флага такта: хост пишет в него 1, пока идёт sb_run. */
+EXPORT("sb_profile_tick") volatile uint32_t *sb_profile_tick(void)
+{
+    return &sandbox_prof_tick;
+}
+
 /*
  * Один запуск скрипта. Все буферы принадлежат хосту (выделены sb_alloc).
  * src и input должны заканчиваться нулевым байтом за пределами длины
@@ -748,6 +761,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
 
     int status;
     JSContext *ctx = new_context(rt);
+    sandbox_prof_phase("(context)");
     st.teardown = 0;
     st.limit = mem_limit;
     if (ctx && st.limit && st.used > st.limit) {
@@ -760,6 +774,7 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
         if (status == ST_SCRIPT)
             status = ST_INTERNAL;
     } else {
+        sandbox_prof_phase("(input)");
         status = run(ctx, src, src_len);
     }
     /* Освобождение рантайма не ограничиваем ни сроком, ни пределом. */
@@ -767,5 +782,6 @@ EXPORT("sb_run") int32_t sb_run(const char *src, uint32_t src_len,
     if (ctx)
         JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+    sandbox_prof_phase("(teardown)");
     return status;
 }

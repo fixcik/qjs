@@ -37,6 +37,11 @@ type Request struct {
 	Seed uint64
 	// Limits — пределы запуска; нулевые поля заменяются значениями по умолчанию.
 	Limits Limits
+	// Profile — снять профиль времени JS в Result.Profile. Только для
+	// разработки: запуск идёт на своём экземпляре, рядом работает горутина,
+	// шлющая такты, и нужен GOMAXPROCS не меньше 2. Исход и вывод скрипта от
+	// профиля не зависят, но срок Limits.Timeout расходуется немного быстрее.
+	Profile bool
 
 	interruptAt uint64 // для тестов: срок истекает на этом опросе хоста
 }
@@ -69,6 +74,9 @@ type Result struct {
 	// LogsTruncated — часть вывода console.log отброшена по пределу.
 	LogsTruncated bool
 	Usage         Usage
+	// Profile — профиль запуска с Request.Profile, в том числе неудачного;
+	// иначе nil.
+	Profile *Profile
 	// Error — ошибка скрипта или превышение предела; тот же указатель
 	// возвращает Run вторым значением.
 	Error *Error

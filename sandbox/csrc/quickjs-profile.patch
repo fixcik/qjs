@@ -1,0 +1,113 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -16300,6 +16300,12 @@
+ 
+ #define JS_CALL_FLAG_COPY_ARGV   (1 << 1)
+ #define JS_CALL_FLAG_GENERATOR   (1 << 2)
++
++/* Профилировщик (profile.h): конец отрезка в месте pc верхнего кадра. */
++extern volatile uint32_t sandbox_prof_tick;
++void sandbox_prof_sample(JSRuntime *rt, const uint8_t *pc);
++#define SANDBOX_PROF(rt, pc) \
++    do { if (unlikely(sandbox_prof_tick)) sandbox_prof_sample(rt, pc); } while (0)
+ 
+ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+                                   JSValueConst this_obj,
+@@ -16322,6 +16328,7 @@
+     if (js_check_stack_overflow(rt, sizeof(arg_buf[0]) * arg_count))
+         return JS_ThrowStackOverflow(ctx);
+ 
++    SANDBOX_PROF(rt, NULL);
+     prev_sf = rt->current_stack_frame;
+     sf->prev_frame = prev_sf;
+     rt->current_stack_frame = sf;
+@@ -16427,6 +16434,7 @@
+         abort();
+     }
+ 
++    SANDBOX_PROF(rt, NULL);
+     rt->current_stack_frame = sf->prev_frame;
+     return ret_val;
+ }
+@@ -16543,6 +16551,7 @@
+         return JS_EXCEPTION;
+     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {
+         if (flags & JS_CALL_FLAG_GENERATOR) {
++            SANDBOX_PROF(rt, NULL);
+             JSAsyncFunctionState *s = JS_VALUE_GET_PTR(func_obj);
+             /* func_obj get contains a pointer to JSFuncAsyncState */
+             /* the stack frame is already allocated */
+@@ -16583,6 +16592,7 @@
+         return call_func(caller_ctx, func_obj, this_obj, argc,
+                          argv, flags);
+     }
++    SANDBOX_PROF(rt, NULL);
+     b = p->u.func.function_bytecode;
+ 
+     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
+@@ -17614,16 +17624,19 @@
+             BREAK;
+ 
+         CASE(OP_goto):
++            SANDBOX_PROF(rt, pc);
+             pc += (int32_t)get_u32(pc);
+             if (unlikely(js_poll_interrupts(ctx)))
+                 goto exception;
+             BREAK;
+         CASE(OP_goto16):
++            SANDBOX_PROF(rt, pc);
+             pc += (int16_t)get_u16(pc);
+             if (unlikely(js_poll_interrupts(ctx)))
+                 goto exception;
+             BREAK;
+         CASE(OP_goto8):
++            SANDBOX_PROF(rt, pc);
+             pc += (int8_t)pc[0];
+             if (unlikely(js_poll_interrupts(ctx)))
+                 goto exception;
+@@ -17633,6 +17646,7 @@
+                 int res;
+                 JSValue op1;
+ 
++                SANDBOX_PROF(rt, pc);
+                 op1 = sp[-1];
+                 pc += 4;
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+@@ -17653,6 +17667,7 @@
+                 int res;
+                 JSValue op1;
+ 
++                SANDBOX_PROF(rt, pc);
+                 op1 = sp[-1];
+                 pc += 4;
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+@@ -17673,6 +17688,7 @@
+                 int res;
+                 JSValue op1;
+ 
++                SANDBOX_PROF(rt, pc);
+                 op1 = sp[-1];
+                 pc += 1;
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+@@ -17693,6 +17709,7 @@
+                 int res;
+                 JSValue op1;
+ 
++                SANDBOX_PROF(rt, pc);
+                 op1 = sp[-1];
+                 pc += 1;
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+@@ -19034,6 +19051,7 @@
+             JS_FreeValue(ctx, *pval);
+         }
+     }
++    SANDBOX_PROF(rt, pc);
+     rt->current_stack_frame = sf->prev_frame;
+     return ret_val;
+ }
+@@ -58950,3 +58968,5 @@
+ #undef malloc
+ #undef free
+ #undef realloc
++
++#include "profile.h"
