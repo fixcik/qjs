@@ -411,3 +411,341 @@
      obj = JS_NewGlobalCConstructor(ctx, "RegExp", js_regexp_constructor, 2,
                                     ctx->class_proto[JS_CLASS_REGEXP]);
      ctx->regexp_ctor = js_dup(obj);
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -2048,6 +2048,8 @@
+     uint8_t *state_stack;
+     size_t state_stack_size;
+     size_t state_stack_len;
++    /* Первые состояния — без аллокатора: большинству вызовов их хватает. */
++    uint64_t state_inline[64];
+ } REExecContext;
+ 
+ static int push_state(REExecContext *s,
+@@ -2066,7 +2068,13 @@
+         new_size = s->state_stack_size * 3 / 2;
+         if (new_size < 8)
+             new_size = 8;
+-        new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->state_size);
++        if (s->state_stack == (uint8_t *)s->state_inline) {
++            new_stack = lre_realloc(s->opaque, NULL, new_size * s->state_size);
++            if (new_stack)
++                memcpy(new_stack, s->state_stack, s->state_stack_len * s->state_size);
++        } else {
++            new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->state_size);
++        }
+         if (!new_stack)
+             return -1;
+         s->state_stack_size = new_size;
+@@ -2097,7 +2105,86 @@
+     }
+     return 0;
+ }
++
++/* Длина инструкции, которая читает ровно один символ; 0 — другая. */
++static size_t lre_char_op_size(const uint8_t *pc)
++{
++    switch(*pc) {
++    case REOP_char8:
++    case REOP_char16:
++    case REOP_char32:
++    case REOP_dot:
++    case REOP_any:
++        return reopcode_info[*pc].size;
++    case REOP_range:
++        return 3 + 4 * get_u16(pc + 1);
++    case REOP_range32:
++        return 3 + 8 * get_u16(pc + 1);
++    default:
++        return 0;
++    }
++}
++
++/* Подходит ли символ c инструкции pc из lre_char_op_size. То же сравнение, что
++ * в lre_exec_backtrack. */
++static force_inline bool lre_char_matches(const REExecContext *s, const uint8_t *pc,
++                                          uint32_t c)
++{
++    uint32_t idx_min, idx_max, idx;
+ 
++    switch(*pc) {
++    case REOP_any:
++        return true;
++    case REOP_dot:
++        return !is_line_terminator(c);
++    }
++    if (s->ignore_case)
++        c = lre_canonicalize(c, s->is_unicode);
++    switch(*pc) {
++    case REOP_char8:
++        return c == get_u8(pc + 1);
++    case REOP_char16:
++        return c == get_u16(pc + 1);
++    case REOP_char32:
++        return c == get_u32(pc + 1);
++    case REOP_range:
++        idx_max = get_u16(pc + 1) - 1;
++        pc += 3;
++        if (c < get_u16(pc))
++            return false;
++        /* 0xffff in for last value means +infinity */
++        if (c >= 0xffff)
++            return get_u16(pc + idx_max * 4 + 2) == 0xffff;
++        for (idx_min = 0; idx_min <= idx_max;) {
++            idx = (idx_min + idx_max) / 2;
++            if (c < get_u16(pc + idx * 4)) {
++                if (idx == 0)
++                    return false;
++                idx_max = idx - 1;
++            } else if (c > get_u16(pc + idx * 4 + 2))
++                idx_min = idx + 1;
++            else
++                return true;
++        }
++        return false;
++    default: /* REOP_range32 */
++        idx_max = get_u16(pc + 1) - 1;
++        pc += 3;
++        for (idx_min = 0; idx_min <= idx_max;) {
++            idx = (idx_min + idx_max) / 2;
++            if (c < get_u32(pc + idx * 8)) {
++                if (idx == 0)
++                    return false;
++                idx_max = idx - 1;
++            } else if (c > get_u32(pc + idx * 8 + 4))
++                idx_min = idx + 1;
++            else
++                return true;
++        }
++        return false;
++    }
++}
++
+ /* return 1 if match, 0 if not match or < 0 if error. */
+ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+                                    StackInt *stack, int stack_len,
+@@ -2496,7 +2583,23 @@
+                 pc += (int)next_pos;
+ 
+                 q = 0;
+-                for(;;) {
++                /* Повтор одного символа — цикл на месте, без вызова
++                   интерпретатора на каждый символ. */
++                val = lre_char_op_size(pc1);
++                if (val != 0 && pc1[val] == REOP_match) {
++                    while (cptr < cbuf_end) {
++                        const uint8_t *cptr1 = cptr;
++                        if (lre_poll_timeout(s))
++                            return LRE_RET_TIMEOUT;
++                        GET_CHAR(c, cptr1, cbuf_end, cbuf_type);
++                        if (!lre_char_matches(s, pc1, c))
++                            break;
++                        cptr = cptr1;
++                        q++;
++                        if (q >= quant_max && quant_max != INT32_MAX)
++                            break;
++                    }
++                } else for(;;) {
+                     if (lre_poll_timeout(s))
+                         return LRE_RET_TIMEOUT;
+                     res = lre_exec_backtrack(s, capture, stack, stack_len,
+@@ -2530,6 +2633,149 @@
+     }
+ }
+ 
++/* Пролог, который lre_compile ставит перед телом нелипкой регулярки:
++ * перебор позиций начала. */
++#define RE_SCAN_PROLOGUE_LEN (5 + 1 + 5)
++
++/* С чего может начаться совпадение: набор инструкций, одна из которых первой
++ * прочтёт символ. Набор может быть шире настоящего, но не уже. */
++#define RE_FIRST_OPS_MAX 8
++#define RE_FIRST_STEPS_MAX 64
++
++typedef struct {
++    const uint8_t *ops[RE_FIRST_OPS_MAX];
++    int count;  /* 0 — отсева нет */
++    int steps;
++    bool anchored; /* совпадение бывает только в начале строки */
++} REFirstChars;
++
++/* Собирает первые инструкции всех путей из pc; false — набор не построить:
++ * путь доходит до конца без символа (пустое совпадение), подходит любой символ
++ * или разбор слишком длинный. Проверки нулевой ширины пропускаются: они могут
++ * только сузить набор. */
++static bool lre_collect_first(const uint8_t *pc, REFirstChars *f)
++{
++    for(;;) {
++        if (++f->steps > RE_FIRST_STEPS_MAX)
++            return false;
++        switch(*pc) {
++        case REOP_save_start:
++        case REOP_save_end:
++            pc += 2;
++            break;
++        case REOP_save_reset:
++            pc += 3;
++            break;
++        case REOP_line_start:
++        case REOP_line_end:
++        case REOP_word_boundary:
++        case REOP_not_word_boundary:
++        case REOP_push_char_pos:
++            pc += 1;
++            break;
++        case REOP_push_i32:
++            pc += 5;
++            break;
++        case REOP_goto:
++        case REOP_lookahead:
++        case REOP_negative_lookahead:
++            /* Тело просмотра вперёд или назад пропускается целиком. */
++            pc += 5 + (int)get_u32(pc + 1);
++            break;
++        case REOP_split_goto_first:
++        case REOP_split_next_first:
++            if (!lre_collect_first(pc + 5 + (int)get_u32(pc + 1), f))
++                return false;
++            pc += 5;
++            break;
++        case REOP_simple_greedy_quant:
++            if (get_u32(pc + 5) == 0 && /* quant_min */
++                !lre_collect_first(pc + 17 + (int)get_u32(pc + 1), f))
++                return false;
++            pc += 17;
++            break;
++        case REOP_char8:
++        case REOP_char16:
++        case REOP_char32:
++        case REOP_dot:
++        case REOP_range:
++        case REOP_range32:
++            if (f->count == RE_FIRST_OPS_MAX)
++                return false;
++            f->ops[f->count++] = pc;
++            return true;
++        default: /* match, any, обратная ссылка, конец тела повтора */
++            return false;
++        }
++    }
++}
++
++static void lre_analyze_first(const REExecContext *s, const uint8_t *pc, REFirstChars *f)
++{
++    const uint8_t *p = pc;
++
++    f->count = f->steps = 0;
++    while (*p == REOP_save_start)
++        p += 2;
++    f->anchored = *p == REOP_line_start && !s->multi_line;
++    if (!f->anchored && !lre_collect_first(pc, f))
++        f->count = 0;
++}
++
++static force_inline bool lre_first_matches(const REExecContext *s, const REFirstChars *f,
++                                           uint32_t c)
++{
++    int i;
++
++    for(i = 0; i < f->count; i++) {
++        if (lre_char_matches(s, f->ops[i], c))
++            return true;
++    }
++    return false;
++}
++
++/* Перебор позиций начала: то же, что исполнение пролога, но без записи
++ * состояния на каждый символ и с отсевом позиций по первому символу. */
++static int lre_exec_scan(REExecContext *s, uint8_t **capture, StackInt *stack,
++                         const uint8_t *pc, const uint8_t *cptr)
++{
++    const uint8_t *cbuf_end = s->cbuf_end, *next;
++    int ret, cbuf_type = s->cbuf_type;
++    bool analyzed = false;
++    REFirstChars first;
++    uint32_t c;
++
++    for(;;) {
++        ret = lre_exec_backtrack(s, capture, stack, 0, pc, cptr, false);
++        if (ret != 0)
++            return ret;
++        if (!analyzed) {
++            lre_analyze_first(s, pc, &first);
++            analyzed = true;
++        }
++        if (first.anchored || cptr >= cbuf_end)
++            return 0;
++        GET_CHAR(c, cptr, cbuf_end, cbuf_type);
++        if (lre_poll_timeout(s))
++            return LRE_RET_TIMEOUT;
++        if (first.count) {
++            for(;;) {
++                if (cptr >= cbuf_end)
++                    return 0;
++                next = cptr;
++                GET_CHAR(c, next, cbuf_end, cbuf_type);
++                if (lre_first_matches(s, &first, c))
++                    break;
++                cptr = next;
++                if (lre_poll_timeout(s))
++                    return LRE_RET_TIMEOUT;
++            }
++        }
++        /* Неудачная попытка могла оставить свои группы. */
++        memset(capture, 0, sizeof(capture[0]) * 2 * s->capture_count);
++    }
++}
++
+ /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
+    starting position of the match and must be such as 0 <= cindex <=
+    clen. */
+@@ -2558,17 +2804,22 @@
+     s->state_size = sizeof(REExecState) +
+         s->capture_count * sizeof(capture[0]) * 2 +
+         s->stack_size_max * sizeof(stack_buf[0]);
+-    s->state_stack = NULL;
++    s->state_stack = (uint8_t *)s->state_inline;
+     s->state_stack_len = 0;
+-    s->state_stack_size = 0;
++    s->state_stack_size = sizeof(s->state_inline) / s->state_size;
+ 
+     for(i = 0; i < s->capture_count * 2; i++)
+         capture[i] = NULL;
+     alloca_size = s->stack_size_max * sizeof(stack_buf[0]);
+     stack_buf = alloca(alloca_size);
+-    ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf + RE_HEADER_LEN,
+-                             cbuf + (cindex << cbuf_type), false);
+-    lre_realloc(s->opaque, s->state_stack, 0);
++    bc_buf += RE_HEADER_LEN;
++    cbuf += cindex << cbuf_type;
++    if (re_flags & LRE_FLAG_STICKY)
++        ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf, cbuf, false);
++    else
++        ret = lre_exec_scan(s, capture, stack_buf, bc_buf + RE_SCAN_PROLOGUE_LEN, cbuf);
++    if (s->state_stack != (uint8_t *)s->state_inline)
++        lre_realloc(s->opaque, s->state_stack, 0);
+     return ret;
+ }
+ 
+--- a/libunicode.c
++++ b/libunicode.c
+@@ -238,6 +238,19 @@
+                 c = c - 'a' + 'A';
+             }
+         }
++    } else if (c >= 0x400 && c < 0x460) {
++        /* Основная кириллица: пары букв на постоянном расстоянии. */
++        if (is_unicode) {
++            if (c < 0x410)
++                c += 0x50;
++            else if (c < 0x430)
++                c += 0x20;
++        } else {
++            if (c >= 0x450)
++                c -= 0x50;
++            else if (c >= 0x430)
++                c -= 0x20;
++        }
+     } else {
+         uint32_t v, code, len;
+         int idx, idx_min, idx_max;
