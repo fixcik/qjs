@@ -15,6 +15,7 @@
 #include <malloc.h>
 
 #include "quickjs.h"
+#include "usable.h"
 
 #define IMPORT(name) __attribute__((import_module("sandbox"), import_name(name)))
 #define EXPORT(name) __attribute__((export_name(name)))
@@ -156,7 +157,7 @@ static void *sb_js_malloc(void *opaque, size_t size)
         st.oom = 1;
         return NULL;
     }
-    account(malloc_usable_size(p), 0);
+    account(sandbox_usable_size(p), 0);
     return p;
 }
 
@@ -177,7 +178,7 @@ static void *sb_js_calloc(void *opaque, size_t count, size_t size)
         st.oom = 1;
         return NULL;
     }
-    account(malloc_usable_size(p), 0);
+    account(sandbox_usable_size(p), 0);
     return p;
 }
 
@@ -185,13 +186,13 @@ static void sb_js_free(void *opaque, void *ptr)
 {
     if (!ptr)
         return;
-    account(0, malloc_usable_size(ptr));
+    account(0, sandbox_usable_size(ptr));
     free(ptr);
 }
 
 static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
 {
-    size_t old = ptr ? malloc_usable_size(ptr) : 0;
+    size_t old = ptr ? sandbox_usable_size(ptr) : 0;
     if (size > old && deadline_refuses(size))
         return NULL;
     if (size > old && over_limit(size, old)) {
@@ -203,13 +204,13 @@ static void *sb_js_realloc(void *opaque, void *ptr, size_t size)
         st.oom = 1;
         return NULL;
     }
-    account(p ? malloc_usable_size(p) : 0, old);
+    account(p ? sandbox_usable_size(p) : 0, old);
     return p;
 }
 
 static size_t sb_js_usable_size(const void *ptr)
 {
-    return malloc_usable_size((void *)ptr);
+    return sandbox_usable_size(ptr);
 }
 
 static const JSMallocFunctions sb_malloc_funcs = {
@@ -780,6 +781,23 @@ EXPORT("sb_peak") uint64_t sb_peak(void)
 EXPORT("sb_alloc_polls") uint32_t sb_alloc_polls(void)
 {
     return st.alloc_polls;
+}
+
+static int usable_size_matches(const void *p)
+{
+    return p && sandbox_usable_size(p) == malloc_usable_size((void *)p);
+}
+
+/* 1 — размер блока из заголовка совпал с libc, в том числе после realloc (для
+ * тестов). */
+EXPORT("sb_check_usable_size") int32_t sb_check_usable_size(uint32_t size, uint32_t grown)
+{
+    void *p = malloc(size);
+    int ok = usable_size_matches(p);
+    void *q = realloc(p, grown);
+    ok = ok && usable_size_matches(q);
+    free(q ? q : p);
+    return ok;
 }
 
 /* Флаги последнего запуска: 1 — отказ по памяти, 2 — обрыв, 4 — истёк срок.

@@ -123,10 +123,12 @@ build() {
   cp "$q"/{quickjs.c,quickjs.h,quickjs-atom.h,quickjs-opcode.h,quickjs-c-atomics.h} "$BUILD/src/"
   cp "$q"/{cutils.c,cutils.h,dtoa.c,dtoa.h,libregexp.c,libregexp.h,libregexp-opcode.h} "$BUILD/src/"
   cp "$q"/{libunicode.c,libunicode.h,libunicode-table.h,list.h,builtin-array-fromasync.h} "$BUILD/src/"
-  cp "$SANDBOX/csrc/"{sandbox.c,profile.h} "$BUILD/src/"
+  cp "$SANDBOX/csrc/"{sandbox.c,profile.h,usable.h} "$BUILD/src/"
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-sandbox.patch")
   # Точки профилировщика — отдельным патчем поверх основного.
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-profile.patch")
+  # Размер блока на каждом выделении — без вызова libc (usable.h).
+  (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-alloc.patch")
 
   local cc="$WASI_SDK/bin/clang"
   local cflags=(

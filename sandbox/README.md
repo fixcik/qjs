@@ -113,7 +113,7 @@ make -C sandbox check-build
 ```
 
 Скрипт берёт QuickJS-ng из подмодуля `qjswasm/quickjs` (закреплённый коммит), применяет
-`csrc/quickjs-sandbox.patch` и `csrc/quickjs-profile.patch`, собирает с `csrc/sandbox.c` закреплёнными wasi-sdk 34.0 и binaryen 133.
+`csrc/quickjs-sandbox.patch`, `csrc/quickjs-profile.patch` и `csrc/quickjs-alloc.patch`, собирает с `csrc/sandbox.c` закреплёнными wasi-sdk 34.0 и binaryen 133.
 Архивы инструментов кэшируются в `.toolchain/cache` в корне репозитория (скачиваются без прав
 администратора); на каждой сборке их sha256 сверяется заново, и инструменты распаковываются в чистую
 `sandbox/build/toolchain`. `make -C sandbox check-build` проверяет, что подложенный `clang` не

@@ -107,3 +107,24 @@ func SerializationFails(e *Engine, r Request) bool {
 	bc, err := inst.serialize(ctx)
 	return err != nil || len(bc.code) == 0
 }
+
+// CheckUsableSize сверяет размер блока из заголовка с malloc_usable_size на
+// выделениях: первое число пары — размер, второе — размер после realloc.
+func CheckUsableSize(ctx context.Context, e *Engine, sizes [][2]uint32) (bad [][2]uint32, err error) {
+	inst, err := newInstance(ctx, e.rt, e.module)
+	if err != nil {
+		return nil, err
+	}
+	defer inst.close()
+	check := inst.mod.ExportedFunction("sb_check_usable_size")
+	for _, s := range sizes {
+		res, err := check.Call(ctx, uint64(s[0]), uint64(s[1]))
+		if err != nil {
+			return nil, err
+		}
+		if res[0] == 0 {
+			bad = append(bad, s)
+		}
+	}
+	return bad, nil
+}

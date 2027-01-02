@@ -1,0 +1,55 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -47,6 +47,7 @@
+ #include "list.h"
+ #include "quickjs.h"
+ #include "libregexp.h"
++#include "usable.h"
+ #include "dtoa.h"
+ 
+ #if defined(EMSCRIPTEN) || defined(_MSC_VER)
+@@ -1526,7 +1527,7 @@
+         return NULL;
+ 
+     s->malloc_count++;
+-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
++    s->malloc_size += sandbox_usable_size(ptr) + MALLOC_OVERHEAD;
+     return ptr;
+ }
+ 
+@@ -1548,7 +1549,7 @@
+         return NULL;
+ 
+     s->malloc_count++;
+-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
++    s->malloc_size += sandbox_usable_size(ptr) + MALLOC_OVERHEAD;
+     return ptr;
+ }
+ 
+@@ -1561,7 +1562,7 @@
+ 
+     s = &rt->malloc_state;
+     s->malloc_count--;
+-    s->malloc_size -= rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
++    s->malloc_size -= sandbox_usable_size(ptr) + MALLOC_OVERHEAD;
+     rt->mf.js_free(s->opaque, ptr);
+ }
+ 
+@@ -1579,7 +1580,7 @@
+         js_free_rt(rt, ptr);
+         return NULL;
+     }
+-    old_size = rt->mf.js_malloc_usable_size(ptr);
++    old_size = sandbox_usable_size(ptr);
+     s = &rt->malloc_state;
+     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
+     if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+@@ -1589,7 +1590,7 @@
+     if (!ptr)
+         return NULL;
+ 
+-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) - old_size;
++    s->malloc_size += sandbox_usable_size(ptr) - old_size;
+     return ptr;
+ }
+ 
