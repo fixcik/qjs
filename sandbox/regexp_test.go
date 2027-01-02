@@ -46,6 +46,8 @@ var regexpCases = []struct{ name, source, want string }{
 	// species и подменённый конструктор.
 	{"species of matchAll", `const r = /a/g; r.constructor = {[Symbol.species]: function (p, f) { return new RegExp("b", f) }}; [..."abb".matchAll(r)].map(m => m[0])`, `["b","b"]`},
 	{"species of split", `const r = /a/; r.constructor = {[Symbol.species]: function (p, f) { return new RegExp("b", f) }}; "abc".split(r)`, `["a","c"]`},
+	{"lastIndex of the species splitter", `let s; const r = /,/; r.constructor = {[Symbol.species]: function (p, f) { return s = new RegExp(p, f) }}; [..."a,b,c".split(r), s.lastIndex]`, `["a","b","c",0]`},
+	{"lastIndex of the species splitter at the limit", `let s; const r = /,/; r.constructor = {[Symbol.species]: function (p, f) { return s = new RegExp(p, f) }}; [..."a,b,c".split(r, 1), s.lastIndex]`, `["a",2]`},
 	{"subclass exec in split", `let n = 0; class R extends RegExp { exec(s) { n++; return super.exec(s) } } ["a1b2".split(new R("\\d")), n]`, `[["a","b",""],4]`},
 
 	// Подменённый exec: алгоритмы обязаны звать его.
