@@ -60,3 +60,41 @@ func TestNoHostCallsAfterCaughtOutOfMemory(t *testing.T) {
 		})
 	}
 }
+
+// colliding — свойства, чьи ключи попадают в одну цепочку хеша: поиск каждого
+// проходит в среднем половину остальных, и вызов на куче в сотни килобайт
+// делает миллионы шагов.
+const collidingKeys = 4000
+const colliding = `const o = {}; for (let i = 0; i < 4000; i++) o[i * 65536] = 1;`
+
+// Размер кучи не говорит о цене таких вызовов, поэтому шаги по цепочке
+// считаются сами: не больше 2^18 между вопросами хосту.
+func TestPropertyChainsPollByLength(t *testing.T) {
+	const calls = 10
+	for name, c := range map[string]struct{ setup, op string }{
+		"isFrozen":                  {`Object.freeze(o);`, `Object.isFrozen(o)`},
+		"isSealed":                  {`Object.seal(o);`, `Object.isSealed(o)`},
+		"freeze":                    {``, `Object.freeze(o)`},
+		"seal":                      {``, `Object.seal(o)`},
+		"values":                    {``, `Object.values(o)`},
+		"keys":                      {``, `Object.keys(o)`},
+		"entries":                   {``, `Object.entries(o)`},
+		"assign":                    {``, `Object.assign({}, o)`},
+		"getOwnPropertyDescriptors": {``, `Object.getOwnPropertyDescriptors(o)`},
+		"defineProperties":          {`for (const k in o) o[k] = {value: 1, configurable: true};`, `Object.defineProperties({}, o)`},
+		"JSON.stringify":            {``, `JSON.stringify(o)`},
+		"bytecode get":              {``, `for (let i = 0; i < 4000; i++) o[i * 65536]`},
+		"bytecode in":               {``, `for (let i = 0; i < 4000; i++) (i * 65536) in o`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustOK(t, sandbox.Request{Source: colliding + c.setup})
+			setup := sandbox.LastPolls(testEngine)
+			mustOK(t, sandbox.Request{Source: colliding + c.setup + `for (let n = 0; n < 10; n++) { ` + c.op + ` } 1`})
+			got := sandbox.LastPolls(testEngine) - setup
+			want := uint64(calls * collidingKeys / 2 * collidingKeys >> 18)
+			if got < want {
+				t.Fatalf("got %d polls for %d calls, want at least %d", got, calls, want)
+			}
+		})
+	}
+}
