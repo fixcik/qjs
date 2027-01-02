@@ -1,6 +1,6 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -16339,6 +16339,12 @@
+@@ -16354,6 +16354,12 @@
  
  #define JS_CALL_FLAG_COPY_ARGV   (1 << 1)
  #define JS_CALL_FLAG_GENERATOR   (1 << 2)
@@ -13,7 +13,7 @@
  
  static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                    JSValueConst this_obj,
-@@ -16361,6 +16367,7 @@
+@@ -16376,6 +16382,7 @@
      if (js_check_stack_overflow(rt, sizeof(arg_buf[0]) * arg_count))
          return JS_ThrowStackOverflow(ctx);
  
@@ -21,7 +21,7 @@
      prev_sf = rt->current_stack_frame;
      sf->prev_frame = prev_sf;
      rt->current_stack_frame = sf;
-@@ -16466,6 +16473,7 @@
+@@ -16481,6 +16488,7 @@
          abort();
      }
  
@@ -29,7 +29,7 @@
      rt->current_stack_frame = sf->prev_frame;
      return ret_val;
  }
-@@ -16582,6 +16590,7 @@
+@@ -16599,6 +16607,7 @@
          return JS_EXCEPTION;
      if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {
          if (flags & JS_CALL_FLAG_GENERATOR) {
@@ -37,7 +37,7 @@
              JSAsyncFunctionState *s = JS_VALUE_GET_PTR(func_obj);
              /* func_obj get contains a pointer to JSFuncAsyncState */
              /* the stack frame is already allocated */
-@@ -16622,6 +16631,7 @@
+@@ -16639,6 +16648,7 @@
          return call_func(caller_ctx, func_obj, this_obj, argc,
                           argv, flags);
      }
@@ -45,7 +45,7 @@
      b = p->u.func.function_bytecode;
  
      if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
-@@ -17653,16 +17663,19 @@
+@@ -17680,16 +17690,19 @@
              BREAK;
  
          CASE(OP_goto):
@@ -65,7 +65,7 @@
              pc += (int8_t)pc[0];
              if (unlikely(js_poll_interrupts(ctx)))
                  goto exception;
-@@ -17672,6 +17685,7 @@
+@@ -17699,6 +17712,7 @@
                  int res;
                  JSValue op1;
  
@@ -73,7 +73,7 @@
                  op1 = sp[-1];
                  pc += 4;
                  if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-@@ -17692,6 +17706,7 @@
+@@ -17719,6 +17733,7 @@
                  int res;
                  JSValue op1;
  
@@ -81,7 +81,7 @@
                  op1 = sp[-1];
                  pc += 4;
                  if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-@@ -17712,6 +17727,7 @@
+@@ -17739,6 +17754,7 @@
                  int res;
                  JSValue op1;
  
@@ -89,7 +89,7 @@
                  op1 = sp[-1];
                  pc += 1;
                  if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-@@ -17732,6 +17748,7 @@
+@@ -17759,6 +17775,7 @@
                  int res;
                  JSValue op1;
  
@@ -97,7 +97,7 @@
                  op1 = sp[-1];
                  pc += 1;
                  if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-@@ -19073,6 +19090,7 @@
+@@ -19124,6 +19141,7 @@
              JS_FreeValue(ctx, *pval);
          }
      }
@@ -105,7 +105,7 @@
      rt->current_stack_frame = sf->prev_frame;
      return ret_val;
  }
-@@ -59009,3 +59027,5 @@
+@@ -59060,3 +59078,5 @@
  #undef malloc
  #undef free
  #undef realloc

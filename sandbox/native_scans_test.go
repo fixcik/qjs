@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -20,7 +21,9 @@ import (
 // setup строит данные, op идёт после отметки, от которой отсчитывается
 // отмена. Без правки каждая op возвращалась позже чем через 5 с, большинство —
 // позже чем через 20 с.
-var nativeScans = []struct{ name, setup, op string }{
+type nativeScan struct{ name, setup, op string }
+
+var nativeScans = []nativeScan{
 	// Сравнение длинных строк с общим началом.
 	{"indexOf", longStrings, `Array(1e6).fill(p).indexOf(q)`},
 	{"includes", longStrings, `Array(1e6).fill(p).includes(q)`},
@@ -78,14 +81,53 @@ var nativeScans = []struct{ name, setup, op string }{
 	{"regexp quadratic repeat", missingInLong, `/a+b/.test(s)`},
 	{"normalize of a normalized string", `const s = "я".repeat(2e7);`, `for (;;) s.normalize()`},
 	{"throw in a long function", `const f = new Function("a", "if (a) {" + "a.b;\n".repeat(150000) + "} for (;;) try { null.x } catch {}");`, `f(0)`},
+
+	// Код без циклов и вызовов: дорогую операцию прервать некому, пока счётчик
+	// не сверит следующая инструкция.
+	straight("straight-line get", deepPrototype, `o.z;`, `o`),
+	straight("straight-line get of length", deepPrototype, `o.length;`, `o`),
+	straight("straight-line set", deepPrototype+`Object.freeze(o);`, `o.z = 1;`, `o`),
+	{"straight-line super get", deepPrototype + `const c = {m() { eval("super.z;".repeat(2e5)) }}; Object.setPrototypeOf(c, o);`, `c.m()`},
+	straight("straight-line typeof", deepPrototype+`Object.setPrototypeOf(globalThis, o);`, `typeof z;`, ``),
+	straight("straight-line with", deepPrototype, `with (o) z;`, `o`, `"var z;"`),
+	straight("straight-line get of colliding keys", collidingLength, strings.Repeat(`o.length;`, 60), `o`),
+	straight("straight-line ==", longStrings+`const r = s + "b";`, `p == r;`, `p, r`),
+	straight("straight-line !==", longStrings+`const r = s + "b";`, `p !== r;`, `p, r`),
+	straight("straight-line <", longStrings+`const r = s + "b";`, `p < r;`, `p, r`),
+	straight("straight-line == of BigInt", bigInts, strings.Repeat(`x == y;`, 60), `x, y`),
+	straight("straight-line < of BigInt", bigInts, strings.Repeat(`x < y;`, 60), `x, y`),
+	straight("straight-line < of BigInt and a fraction", bigInts, strings.Repeat(`x < 1.5;`, 60), `x`),
+	straight("straight-line unary plus", longNumber, `+n;`, `n`),
+	straight("straight-line minus", longNumber, `n - 1;`, `n`),
+	straight("straight-line and", longNumber, `n & 1;`, `n`),
+	straight("straight-line increment", longNumber, `x = n; x++;`, `n`, `"let x;"`),
+	straight("straight-line array length", `const a = []; for (let i = 0; i < 1e5; i++) a["k" + i] = 1; a[1e6] = 1;`, `a.length = 1e5; a.length = 0;`, `a`),
+	straight("straight-line throw", ``, `try { c = 1 } catch {}`, ``, `"const c = 0; if (c) {" + "c.b;\n".repeat(5e5) + "}"`),
+}
+
+// straight — op 1e4 раз подряд (больше блоков try в одну функцию не помещается)
+// в теле функции с параметрами params; параметры берут одноимённые переменные
+// скрипта. Компиляция остаётся в подготовке: она опрашивает срок сама.
+func straight(name, setup, op, params string, prologue ...string) nativeScan {
+	start := `""`
+	if len(prologue) > 0 {
+		start = prologue[0]
+	}
+	return nativeScan{
+		name:  name,
+		setup: setup + fmt.Sprintf("const f = new Function(%q, %s + %q.repeat(1e4));", params, start, op),
+		op:    "f(" + params + ")",
+	}
 }
 
 const (
-	longStrings   = `const s = "a".repeat(2e7), p = s + "b", q = s + "c";`
-	mixed         = `const v = [p, q], a = []; for (let i = 0; i < 1e5; i++) a.push(v[i % 2]);`
-	missingInLong = `const s = "a".repeat(2e7);`
-	longNumber    = `const n = " ".repeat(5e7) + "1";`
-	deepPrototype = `let o = {}; for (let i = 0; i < 3e5; i++) o = Object.create(o);`
+	longStrings     = `const s = "a".repeat(2e7), p = s + "b", q = s + "c";`
+	mixed           = `const v = [p, q], a = []; for (let i = 0; i < 1e5; i++) a.push(v[i % 2]);`
+	missingInLong   = `const s = "a".repeat(2e7);`
+	longNumber      = `const n = " ".repeat(5e7) + "1";`
+	bigInts         = `const x = (1n << 262000n) + 1n, y = x + 0n;`
+	collidingLength = `const o = {length: 1}; for (let i = 1; i < 16000; i++) o[i * 65536 + 50] = 1;`
+	deepPrototype   = `let o = {}; for (let i = 0; i < 3e5; i++) o = Object.create(o);`
 )
 
 // Отмена приходит через 300 мс после начала операции: к этому времени
