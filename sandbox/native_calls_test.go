@@ -98,3 +98,15 @@ func TestPropertyChainsPollByLength(t *testing.T) {
 		})
 	}
 }
+
+// Исключение из ловушки isExtensible после обхода свойств теряло их список.
+func TestIsSealedFailureFreesProperties(t *testing.T) {
+	for _, fn := range []string{"isSealed", "isFrozen"} {
+		mustOK(t, sandbox.Request{Source: `
+			const p = new Proxy(Object.freeze({a: 1, b: 2}), {isExtensible() { throw 1 }});
+			try { Object.` + fn + `(p) } catch {} 1`})
+		if n := sandbox.LastLeakedBytes(testEngine); n != 0 {
+			t.Errorf("%s leaked %d bytes", fn, n)
+		}
+	}
+}

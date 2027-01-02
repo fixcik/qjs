@@ -877,15 +877,16 @@
                  /* remove leading zero limbs */
                  while (len > 1 && r->tab[len - 1] == 0)
                      len--;
-@@ -12319,6 +12672,12 @@
+@@ -12318,7 +12671,13 @@
+             str = JS_ToCStringLen(ctx, &len, val);
              JS_FreeValue(ctx, val);
              if (!str)
-                 return JS_EXCEPTION;
++                return JS_EXCEPTION;
 +            /* Math.max, Float64Array.of и другие циклы по аргументам
 +             * разбирают строки без других опросов. */
 +            if (SANDBOX_CHARGE(ctx, len >> 3)) {
 +                JS_FreeCString(ctx, str);
-+                return JS_EXCEPTION;
+                 return JS_EXCEPTION;
 +            }
              p = str;
              p += skip_spaces(p);
@@ -1658,6 +1659,15 @@
          JSPropertyDescriptor desc;
          JSAtom prop = props[i].atom;
  
+@@ -38484,7 +39037,7 @@
+     }
+     res = JS_IsExtensible(ctx, obj);
+     if (res < 0)
+-        return JS_EXCEPTION;
++        goto exception;
+     res ^= 1;
+ done:
+     js_free_prop_enum(ctx, props, len);
 @@ -40216,6 +40769,11 @@
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -1866,17 +1876,18 @@
          goto exception;
      js_free(ctx, as);
      as = ts;
-@@ -44263,6 +44883,10 @@
+@@ -44263,7 +44883,11 @@
      // TODO(bnoordhuis) skip normalization when input is latin1
      bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
                             (DynBufReallocFunc *)js_realloc);
 +#ifdef SANDBOX_STRING_POLL
-+    if (bn == -1)
+     if (bn == -1)
 +        sandbox_normalize_failed(ctx);
 +#endif
-     if (bn == -1)
++    if (bn == -1)
          goto exception;
      js_free(ctx, bs);
+     bs = ts;
 @@ -44404,9 +45028,19 @@
      }
  
