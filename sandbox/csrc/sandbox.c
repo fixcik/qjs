@@ -466,6 +466,26 @@ fail:
     return JS_EXCEPTION;
 }
 
+/* Итог по флагам песочницы; -1 — флагов нет, решает само исключение. */
+static int status_from_flags(void)
+{
+    if (st.oom)
+        return ST_MEMORY;
+    if (st.aborted)
+        return ST_ABORTED;
+    if (st.timed_out)
+        return ST_INTERRUPTED;
+    return -1;
+}
+
+static JSValue throw_uncatchable(JSContext *ctx, const char *msg)
+{
+    JS_ThrowInternalError(ctx, "%s", msg);
+    JSValue exc = JS_GetException(ctx);
+    JS_SetUncatchableError(ctx, exc);
+    return JS_Throw(ctx, exc);
+}
+
 /* Мост к тулам хоста: tools.<имя>(args) -> JSON.parse(host.call(имя, JSON.stringify(args))). */
 static JSValue js_tool_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
                             int magic, JSValueConst *func_data)
@@ -490,6 +510,15 @@ static JSValue js_tool_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
         return JS_EXCEPTION;
     }
 
+    /* Сериализация аргумента исполняет код скрипта (toJSON, геттеры, ловушки
+     * Proxy), и отказ по памяти или срок он мог перехватить уже после опроса
+     * перед вызовом моста. */
+    if (status_from_flags() >= 0) {
+        JS_FreeCString(ctx, name);
+        JS_FreeCString(ctx, args);
+        return throw_uncatchable(ctx, "interrupted");
+    }
+
     uint32_t out_len = 0;
     int32_t code = host_call(name, (uint32_t)name_len, args, (uint32_t)args_len, &out_len);
     JS_FreeCString(ctx, name);
@@ -499,10 +528,7 @@ static JSValue js_tool_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
         /* Обрыв: флаг ставится до любых выделений, чтобы отказ по памяти или
          * сроку не подменил причину. Текст причины хранит хост. */
         st.aborted = 1;
-        JS_ThrowInternalError(ctx, "aborted by host");
-        JSValue exc = JS_GetException(ctx);
-        JS_SetUncatchableError(ctx, exc);
-        return JS_Throw(ctx, exc);
+        return throw_uncatchable(ctx, "aborted by host");
     }
 
     char *buf = js_malloc(ctx, (size_t)out_len + 1);
@@ -619,20 +645,6 @@ static int is_stack_overflow(JSContext *ctx, JSValueConst exc)
     int r = strcmp(s, "Maximum call stack size exceeded") == 0;
     JS_FreeCString(ctx, s);
     return r;
-}
-
-/* Классификация исключения. Флаги памяти и моста важнее текста исключения:
- * скрипт мог перехватить первое исключение и бросить своё. */
-/* Итог по флагам песочницы; -1 — флагов нет, решает само исключение. */
-static int status_from_flags(void)
-{
-    if (st.oom)
-        return ST_MEMORY;
-    if (st.aborted)
-        return ST_ABORTED;
-    if (st.timed_out)
-        return ST_INTERRUPTED;
-    return -1;
 }
 
 /* Классификация исключения. Флаги важнее текста исключения: скрипт мог

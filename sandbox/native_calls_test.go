@@ -36,6 +36,11 @@ func TestNoHostCallsAfterCaughtOutOfMemory(t *testing.T) {
 	for name, src := range map[string]string{
 		"in a native function": `try { "x".repeat(8 << 20) } catch {} tools.echo(1)`,
 		"in bytecode":          `let a = null; try { for (;;) a = {a, b: 1, c: 2} } catch {} a = null; tools.echo(1)`,
+		// Отказ, пойманный внутри сериализации аргумента самого вызова.
+		"in toJSON of the argument":       `tools.echo({toJSON() { try { "x".repeat(8 << 20) } catch {} return 1 }})`,
+		"in a getter of the argument":     `tools.echo({get a() { try { "x".repeat(8 << 20) } catch {} return 1 }})`,
+		"in a proxy trap of the argument": `tools.echo(new Proxy({}, {ownKeys() { try { "x".repeat(8 << 20) } catch {} return [] }}))`,
+		"in toJSON, the call is in a try": `try { tools.echo({toJSON() { try { "x".repeat(8 << 20) } catch {} return 1 }}) } catch {} tools.echo(2)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
