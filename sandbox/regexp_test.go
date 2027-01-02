@@ -184,9 +184,7 @@ func TestRegExpFailuresDoNotLeak(t *testing.T) {
 	full := mustOK(t, sandbox.Request{Source: source})
 	polls := sandbox.LastPolls(testEngine)
 	step := max(polls/150, 1)
-	// Последние опросы идут при выдаче готового результата: обрыв там движок
-	// сейчас теряет сам, к регуляркам это не относится.
-	for n := uint64(1); n < polls-10; n += step {
+	for n := uint64(1); n <= polls; n += step {
 		res, err := run(t, sandbox.WithInterruptAt(sandbox.Request{Source: source}, n))
 		if err == nil {
 			t.Fatalf("interrupt at poll %d of %d was lost: %s", n, polls, res.Value)

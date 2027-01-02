@@ -278,16 +278,25 @@ static JSValue js_math_random(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_NewFloat64(ctx, (double)v / (double)(1ULL << 53));
 }
 
-static void output_value_string(JSContext *ctx, int kind, JSValueConst v)
+/* -1 — текст не получен, исключение ждёт вызывающего. Перекодировка в UTF-8
+ * выделяет память, и отказать ей могут и предел, и вышедший срок. */
+static int output_string(JSContext *ctx, int kind, JSValueConst v)
 {
     size_t len;
     const char *s = JS_ToCStringLen(ctx, &len, v);
-    if (!s) {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        return;
-    }
+    if (!s)
+        return -1;
     host_output(kind, s, (uint32_t)len);
     JS_FreeCString(ctx, s);
+    return 0;
+}
+
+/* Журнал и текст ошибки: потерянная строка исхода не меняет, его решают флаги
+ * песочницы. */
+static void output_value_string(JSContext *ctx, int kind, JSValueConst v)
+{
+    if (output_string(ctx, kind, v) < 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
 }
 
 /* console.log: строки как есть, остальное — JSON, иначе String(). */
@@ -698,11 +707,15 @@ static int finish_value(JSContext *ctx, JSValue v)
         return report_exception(ctx, 0);
     if (JS_IsUndefined(json)) {
         host_output(OUT_RESULT, "null", 4);
-    } else {
-        output_value_string(ctx, OUT_RESULT, json);
+    } else if (output_string(ctx, OUT_RESULT, json) < 0) {
+        JS_FreeValue(ctx, json);
+        return report_exception(ctx, 0);
     }
     JS_FreeValue(ctx, json);
-    return ST_OK;
+    /* Срок мог выйти и при удачной выдаче: мелким выделениям после него не
+     * отказывают. */
+    flagged = status_from_flags();
+    return flagged >= 0 ? flagged : ST_OK;
 }
 
 static JSValue compile(JSContext *ctx, const char *src, size_t src_len)
