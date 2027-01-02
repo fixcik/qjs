@@ -86,6 +86,9 @@ func CachedBytecode(e *Engine, r Request) (code []byte, ok bool) {
 // LastFromBytecode — последний запуск загрузил скрипт из байткода.
 func LastFromBytecode(e *Engine) bool { return e.lastFromCode.Load() }
 
+// LastRegExpCompiles — сколько шаблонов регулярок скомпилировал последний запуск.
+func LastRegExpCompiles(e *Engine) uint32 { return e.lastRegExps.Load() }
+
 // IdleInstances — сколько экземпляров простаивает в пуле.
 func IdleInstances(e *Engine) int { return len(e.pool) }
 

@@ -129,6 +129,8 @@ build() {
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-profile.patch")
   # Размер блока на каждом выделении — без вызова libc (usable.h).
   (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-alloc.patch")
+  # Ускорение регулярок (docs/regexp-speed.md).
+  (cd "$BUILD/src" && patch -s -p1 < "$SANDBOX/csrc/quickjs-regexp.patch")
 
   local cc="$WASI_SDK/bin/clang"
   local cflags=(

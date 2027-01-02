@@ -1,0 +1,1564 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -247,6 +247,26 @@
+     JSValueConst value;
+ } JSValueLink;
+ 
++/* Кэш скомпилированных регулярок (docs/regexp-speed.md). Шаблон — своя копия
++ * символов, а не ссылка на строку скрипта: чужая строка может держать длинного
++ * родителя или стать атомом, а кэш чистится и изнутри аллокатора. */
++#define SANDBOX_RE_CACHE_SIZE 64
++#define SANDBOX_RE_CACHE_BYTES (128 << 10)
++
++typedef struct {
++    void *pattern; /* NULL — запись пуста */
++    JSString *bytecode;
++    uint32_t pattern_len : 31; /* в символах */
++    uint32_t is_wide_char : 1;
++    int flags;
++} SandboxRegExpEntry;
++
++typedef struct {
++    SandboxRegExpEntry entries[SANDBOX_RE_CACHE_SIZE];
++    uint32_t bytes; /* шаблоны и байткод всех записей */
++    uint32_t next;  /* какую запись занимать следующей: вытеснение по кругу */
++} SandboxRegExpCache;
++
+ struct JSRuntime {
+     JSMallocFunctions mf;
+     JSMallocState malloc_state;
+@@ -279,6 +299,7 @@
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+     struct list_head string_list; /* list of JSString.link */
+ #endif
++    SandboxRegExpCache sandbox_re_cache;
+     /* stack limitation */
+     uintptr_t stack_size; /* in bytes, 0 if no limit */
+     uintptr_t stack_top;
+@@ -446,6 +467,8 @@
+    enough to call the interrupt callback often. */
+ #define JS_INTERRUPT_COUNTER_INIT 10000
+ 
++#define SANDBOX_RE_FLAG_COUNT 8
++
+ struct JSContext {
+     JSGCObjectHeader header; /* must come first */
+     JSRuntime *rt;
+@@ -455,12 +478,19 @@
+     int binary_object_size;
+ 
+     JSShape *array_shape;   /* initial shape for Array objects */
++    JSShape *sandbox_re_result_shape; /* массив-результат exec: length, groups, index, input */
+ 
+     JSValue *class_proto;
+     JSValue function_proto;
+     JSValue function_ctor;
+     JSValue array_ctor;
+     JSValue regexp_ctor;
++    /* Где в RegExp.prototype лежат встроенные геттеры флагов: по ним
++     * sandbox_regexp_is_plain проверяет, что скрипт их не менял. */
++    struct {
++        JSAtom atom;
++        uint32_t index;
++    } sandbox_re_flags[SANDBOX_RE_FLAG_COUNT];
+     JSValue promise_ctor;
+     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
+     JSValue error_ctor;
+@@ -1225,6 +1255,7 @@
+ static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len);
+ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+                                  JSValueConst flags);
++bool sandbox_regexp_cache_drop(JSRuntime *rt);
+ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
+                                               JSValue pattern, JSValue bc);
+ static void gc_decref(JSRuntime *rt);
+@@ -2215,6 +2246,7 @@
+     int i;
+ 
+     rt->in_free = true;
++    sandbox_regexp_cache_drop(rt);
+     JS_FreeValueRT(rt, rt->current_exception);
+ 
+     list_for_each_safe(el, el1, &rt->job_list) {
+@@ -2576,6 +2608,8 @@
+ 
+     if (ctx->array_shape)
+         mark_func(rt, &ctx->array_shape->header);
++    if (ctx->sandbox_re_result_shape)
++        mark_func(rt, &ctx->sandbox_re_result_shape->header);
+ }
+ 
+ void JS_FreeContext(JSContext *ctx)
+@@ -2642,10 +2676,13 @@
+     JS_FreeValue(ctx, ctx->promise_ctor);
+     JS_FreeValue(ctx, ctx->array_ctor);
+     JS_FreeValue(ctx, ctx->regexp_ctor);
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++)
++        JS_FreeAtom(ctx, ctx->sandbox_re_flags[i].atom);
+     JS_FreeValue(ctx, ctx->function_ctor);
+     JS_FreeValue(ctx, ctx->function_proto);
+ 
+     js_free_shape_null(ctx->rt, ctx->array_shape);
++    js_free_shape_null(ctx->rt, ctx->sandbox_re_result_shape);
+ 
+     list_del(&ctx->link);
+     remove_gc_object(&ctx->header);
+@@ -5158,7 +5195,7 @@
+             p->u.array.count = 0;
+             p->u.array.u1.size = 0;
+             /* the length property is always the first one */
+-            if (likely(sh == ctx->array_shape)) {
++            if (likely(sh == ctx->array_shape || sh == ctx->sandbox_re_result_shape)) {
+                 pr = &p->prop[0];
+             } else {
+                 /* only used for the first array */
+@@ -44951,6 +44988,33 @@
+     return JS_EXCEPTION;
+ }
+ 
++/* Символы, которые NFC не меняет ни сами по себе, ни рядом с другими: класс
++ * сочетания 0, NFC_Quick_Check=Yes. Список неполный, но в него целиком
++ * попадает обычный русский и английский текст. */
++static inline bool sandbox_nfc_inert(uint32_t c)
++{
++    return c < 0x300 ||
++        (c >= 0x400 && c < 0x530 && !(c >= 0x483 && c <= 0x487)) ||
++        (c >= 0x2010 && c <= 0x2027) ||
++        c == 0x20BD || c == 0x2116;
++}
++
++/* 1 — строка целиком из таких символов, 0 — не известно, -1 — исключение. */
++static int sandbox_is_nfc(JSContext *ctx, JSString *p)
++{
++    uint32_t i;
++
++    if (!p->is_wide_char)
++        return 1;
++    for(i = 0; i < p->len; i++) {
++        if (!sandbox_nfc_inert(str16(p)[i]))
++            return 0;
++        if ((i & 0xffff) == 0xffff && SANDBOX_CHARGE(ctx, 0x10000 >> 3))
++            return -1;
++    }
++    return 1;
++}
++
+ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+ {
+@@ -44964,6 +45028,15 @@
+     val = JS_ToStringCheckObject(ctx, this_val);
+     if (JS_IsException(val))
+         return val;
++    if (argc == 0 || JS_IsUndefined(argv[0])) {
++        int r = sandbox_is_nfc(ctx, JS_VALUE_GET_STRING(val));
++        if (r > 0)
++            return val;
++        if (r < 0) {
++            JS_FreeValue(ctx, val);
++            return JS_EXCEPTION;
++        }
++    }
+     buf = NULL; // appease bogus -Wmaybe-uninitialized warning
+     buf_len = JS_ToUTF32String(ctx, &buf, val);
+     JS_FreeValue(ctx, val);
+@@ -45823,23 +45896,21 @@
+     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->pattern));
+ }
+ 
+-/* create a string containing the RegExp bytecode */
+-static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+-                                 JSValueConst flags)
++extern uint32_t sandbox_regexp_compiles;
++extern bool sandbox_memory_spare(size_t size);
++
++/* Разбор строки флагов; -1 — исключение. */
++static int js_regexp_parse_flags(JSContext *ctx, JSValueConst flags)
+ {
+     const char *str;
+     int re_flags, mask;
+-    uint8_t *re_bytecode_buf;
+     size_t i, len;
+-    int re_bytecode_len;
+-    JSValue ret;
+-    char error_msg[64];
+ 
+     re_flags = 0;
+     if (!JS_IsUndefined(flags)) {
+         str = JS_ToCStringLen(ctx, &len, flags);
+         if (!str)
+-            return JS_EXCEPTION;
++            return -1;
+         /* XXX: re_flags = LRE_FLAG_OCTAL unless strict mode? */
+         for (i = 0; i < len; i++) {
+             switch(str[i]) {
+@@ -45873,7 +45944,8 @@
+             if ((re_flags & mask) != 0) {
+             bad_flags:
+                 JS_FreeCString(ctx, str);
+-                return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++                JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++                return -1;
+             }
+             re_flags |= mask;
+         }
+@@ -45881,9 +45953,25 @@
+     }
+ 
+     if (re_flags & LRE_FLAG_UNICODE)
+-        if (re_flags & LRE_FLAG_UNICODE_SETS)
+-            return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++        if (re_flags & LRE_FLAG_UNICODE_SETS) {
++            JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
++            return -1;
++        }
++    return re_flags;
++}
+ 
++/* create a string containing the RegExp bytecode */
++static JSValue js_compile_regexp_flags(JSContext *ctx, JSValueConst pattern,
++                                       int re_flags)
++{
++    const char *str;
++    uint8_t *re_bytecode_buf;
++    size_t len;
++    int re_bytecode_len;
++    JSValue ret;
++    char error_msg[64];
++
++    sandbox_regexp_compiles++;
+     str = JS_ToCStringLen2(ctx, &len, pattern, !(re_flags & LRE_FLAG_UNICODE));
+     if (!str)
+         return JS_EXCEPTION;
+@@ -45906,6 +45994,128 @@
+     ret = js_new_string8_len(ctx, (char *)re_bytecode_buf, re_bytecode_len);
+     js_free(ctx, re_bytecode_buf);
+     return ret;
++}
++
++/* Компиляция литерала при разборе скрипта: мимо кэша, чтобы расход памяти не
++ * зависел от того, разобран скрипт или загружен из байткода. */
++static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
++                                 JSValueConst flags)
++{
++    int re_flags = js_regexp_parse_flags(ctx, flags);
++    if (re_flags < 0)
++        return JS_EXCEPTION;
++    return js_compile_regexp_flags(ctx, pattern, re_flags);
++}
++
++/* Сколько раз за запуск компилировался шаблон (для тестов). */
++uint32_t sandbox_regexp_compiles;
++
++static uint32_t sandbox_regexp_entry_bytes(const SandboxRegExpEntry *e)
++{
++    return (e->pattern_len << e->is_wide_char) + e->bytecode->len;
++}
++
++static void sandbox_regexp_entry_free(JSRuntime *rt, SandboxRegExpEntry *e)
++{
++    SandboxRegExpEntry old = *e;
++
++    if (!old.pattern)
++        return;
++    rt->sandbox_re_cache.bytes -= sandbox_regexp_entry_bytes(&old);
++    e->pattern = NULL;
++    js_free_rt(rt, old.pattern);
++    JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, old.bytecode));
++}
++
++/* Отдаёт память кэша; false — кэш пуст. Зовётся и аллокатором у предела
++ * памяти, поэтому здесь освобождаются только строки, которых скрипт не видит:
++ * они не бывают атомами и не держат других объектов. */
++bool sandbox_regexp_cache_drop(JSRuntime *rt)
++{
++    SandboxRegExpCache *c = &rt->sandbox_re_cache;
++    int i;
++
++    if (c->bytes == 0)
++        return false;
++    for(i = 0; i < SANDBOX_RE_CACHE_SIZE; i++)
++        sandbox_regexp_entry_free(rt, &c->entries[i]);
++    return true;
++}
++
++static JSValue sandbox_regexp_cache_get(JSContext *ctx, JSString *p, int re_flags)
++{
++    SandboxRegExpCache *c = &ctx->rt->sandbox_re_cache;
++    int i;
++
++    for(i = 0; i < SANDBOX_RE_CACHE_SIZE; i++) {
++        SandboxRegExpEntry *e = &c->entries[i];
++        if (e->pattern && e->flags == re_flags && e->pattern_len == p->len &&
++            e->is_wide_char == p->is_wide_char &&
++            !memcmp(e->pattern, strv(p), (size_t)p->len << p->is_wide_char))
++            return js_dup(JS_MKPTR(JS_TAG_STRING, e->bytecode));
++    }
++    return JS_UNDEFINED;
++}
++
++static void sandbox_regexp_cache_put(JSContext *ctx, JSString *p, int re_flags,
++                                     JSString *bytecode)
++{
++    JSRuntime *rt = ctx->rt;
++    SandboxRegExpCache *c = &rt->sandbox_re_cache;
++    SandboxRegExpEntry *e;
++    size_t size = (size_t)p->len << p->is_wide_char;
++    uint32_t bytes;
++    void *pattern;
++
++    /* Одна большая регулярка не вытесняет остальные. */
++    if (size > SANDBOX_RE_CACHE_BYTES / 4 ||
++        size + bytecode->len > SANDBOX_RE_CACHE_BYTES / 4)
++        return;
++    bytes = size + bytecode->len;
++    /* Копия не должна стать причиной отказа по памяти. */
++    if (!sandbox_memory_spare(size))
++        return;
++    pattern = js_malloc_rt(rt, size + 1); /* + 1: у пустого шаблона тоже есть копия */
++    if (!pattern)
++        return;
++    memcpy(pattern, strv(p), size);
++    do {
++        e = &c->entries[c->next];
++        c->next = (c->next + 1) % SANDBOX_RE_CACHE_SIZE;
++        sandbox_regexp_entry_free(rt, e);
++    } while (c->bytes + bytes > SANDBOX_RE_CACHE_BYTES);
++    e->pattern = pattern;
++    e->pattern_len = p->len;
++    e->is_wide_char = p->is_wide_char;
++    e->flags = re_flags;
++    e->bytecode = bytecode;
++    bytecode->header.ref_count++;
++    c->bytes += bytes;
++}
++
++/* Байткод для шаблона и флагов: из самой регулярки re (может быть NULL), если
++ * она с теми же шаблоном и флагами, из кэша или компиляцией. */
++static JSValue sandbox_regexp_bytecode(JSContext *ctx, const JSRegExp *re,
++                                       JSValueConst pattern, JSValueConst flags)
++{
++    JSString *p = JS_VALUE_GET_STRING(pattern);
++    int re_flags = js_regexp_parse_flags(ctx, flags);
++    JSValue bc;
++
++    if (re_flags < 0)
++        return JS_EXCEPTION;
++    /* Разбор flags мог позвать код скрипта, а тот — re.compile(): сверяем
++     * текущее содержимое re. */
++    if (re && re->pattern == p &&
++        (lre_get_flags(str8(re->bytecode)) & ~LRE_FLAG_NAMED_GROUPS) == re_flags)
++        return js_dup(JS_MKPTR(JS_TAG_STRING, re->bytecode));
++    bc = sandbox_regexp_cache_get(ctx, p, re_flags);
++    if (!JS_IsUndefined(bc))
++        return bc;
++    bc = js_compile_regexp_flags(ctx, pattern, re_flags);
++    if (!JS_IsException(bc))
++        sandbox_regexp_cache_put(ctx, p, re_flags, JS_VALUE_GET_STRING(bc));
++    return bc;
+ }
+ 
+ /* create a RegExp object from a string containing the RegExp bytecode
+@@ -46034,7 +46244,7 @@
+                 goto fail;
+         }
+     }
+-    bc = js_compile_regexp(ctx, pattern, flags);
++    bc = sandbox_regexp_bytecode(ctx, re, pattern, flags);
+     if (JS_IsException(bc))
+         goto fail;
+     JS_FreeValue(ctx, flags);
+@@ -46072,7 +46282,7 @@
+             pattern = JS_ToString(ctx, pattern1);
+         if (JS_IsException(pattern))
+             goto fail;
+-        bc = js_compile_regexp(ctx, pattern, flags1);
++        bc = sandbox_regexp_bytecode(ctx, NULL, pattern, flags1);
+         if (JS_IsException(bc))
+             goto fail;
+     }
+@@ -46179,16 +46389,145 @@
+ 
+     flags = lre_get_flags(str8(re->bytecode));
+     return js_bool(flags & mask);
++}
++
++/* Порядок — порядок букв в flags и порядок чтения свойств по спецификации. */
++static const struct {
++    char letter;
++    uint16_t mask;
++    const char *name;
++} sandbox_re_flag_info[SANDBOX_RE_FLAG_COUNT] = {
++    { 'd', LRE_FLAG_INDICES, "hasIndices" },
++    { 'g', LRE_FLAG_GLOBAL, "global" },
++    { 'i', LRE_FLAG_IGNORECASE, "ignoreCase" },
++    { 'm', LRE_FLAG_MULTILINE, "multiline" },
++    { 's', LRE_FLAG_DOTALL, "dotAll" },
++    { 'u', LRE_FLAG_UNICODE, "unicode" },
++    { 'v', LRE_FLAG_UNICODE_SETS, "unicodeSets" },
++    { 'y', LRE_FLAG_STICKY, "sticky" },
++};
++
++/* Запоминает места геттеров флагов в только что построенном прототипе и
++ * создаёт exec: без этого он появился бы при первом чтении, и до него
++ * sandbox_regexp_plain_exec не узнал бы встроенный exec. */
++static void sandbox_regexp_init_flags(JSContext *ctx)
++{
++    JSObject *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]);
++    int i;
++
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++        JSAtom atom = JS_NewAtom(ctx, sandbox_re_flag_info[i].name);
++        JSShapeProperty *prs = find_own_property1(proto, atom);
++        ctx->sandbox_re_flags[i].atom = atom;
++        ctx->sandbox_re_flags[i].index = prs - get_shape_prop(proto->shape);
++    }
++    JS_FreeValue(ctx, JS_GetProperty(ctx, ctx->class_proto[JS_CLASS_REGEXP], JS_ATOM_exec));
++}
++
++/* Форма результата exec — та же, что получилась бы добавлением свойств по
++ * одному. Нужна форма массива, поэтому зовётся при первом exec. */
++static int sandbox_regexp_init_result_shape(JSContext *ctx)
++{
++    static const JSAtom names[] = { JS_ATOM_groups, JS_ATOM_index, JS_ATOM_input };
++    JSValue obj = JS_NewArray(ctx);
++    int i;
++
++    if (JS_IsException(obj))
++        return -1;
++    for(i = 0; i < countof(names); i++) {
++        if (JS_DefinePropertyValue(ctx, obj, names[i], JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
++            JS_FreeValue(ctx, obj);
++            return -1;
++        }
++    }
++    ctx->sandbox_re_result_shape = js_dup_shape(JS_VALUE_GET_OBJ(obj)->shape);
++    JS_FreeValue(ctx, obj);
++    return 0;
++}
++
++/* Пустой результат exec с местом под count групп. */
++static JSValue sandbox_regexp_new_result(JSContext *ctx, int count)
++{
++    JSValue obj;
++    JSObject *p;
++    int i;
++
++    if (unlikely(!ctx->sandbox_re_result_shape) && sandbox_regexp_init_result_shape(ctx))
++        return JS_EXCEPTION;
++    obj = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->sandbox_re_result_shape),
++                                JS_CLASS_ARRAY);
++    if (JS_IsException(obj))
++        return obj;
++    p = JS_VALUE_GET_OBJ(obj);
++    for(i = 1; i <= 3; i++)
++        p->prop[i].u.value = JS_UNDEFINED;
++    if (expand_fast_array(ctx, p, count)) {
++        JS_FreeValue(ctx, obj);
++        return JS_EXCEPTION;
++    }
++    return obj;
++}
++
++/* Регулярка без собственных свойств, кроме lastIndex, и прямо под
++ * RegExp.prototype. */
++static JSRegExp *sandbox_regexp_bare(JSContext *ctx, JSValueConst obj)
++{
++    JSObject *p = JS_VALUE_GET_OBJ(obj);
++
++    if (p->class_id != JS_CLASS_REGEXP || p->shape->prop_count != 1 ||
++        p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]))
++        return NULL;
++    return &p->u.regexp;
++}
++
++/* Чтение флагов obj не зовёт код скрипта и вернёт то, что записано в
++ * байткоде: сама регулярка и все геттеры флагов в прототипе нетронуты. */
++static JSRegExp *sandbox_regexp_plain_flags(JSContext *ctx, JSValueConst obj)
++{
++    JSRegExp *re = sandbox_regexp_bare(ctx, obj);
++    JSObject *proto;
++    int i;
++
++    if (!re)
++        return NULL;
++    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]);
++    for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++        uint32_t index = ctx->sandbox_re_flags[i].index;
++        JSShapeProperty *prs = &get_shape_prop(proto->shape)[index];
++        JSObject *getter;
++        /* Удалённые свойства со временем вычищаются, и места сдвигаются. */
++        if (index >= proto->shape->prop_count ||
++            prs->atom != ctx->sandbox_re_flags[i].atom ||
++            (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
++            return NULL;
++        getter = proto->prop[index].u.getset.getter;
++        if (!getter || getter->class_id != JS_CLASS_C_FUNCTION ||
++            getter->u.cfunc.c_function.getter_magic != js_regexp_get_flag ||
++            getter->u.cfunc.magic != sandbox_re_flag_info[i].mask)
++            return NULL;
++    }
++    return re;
+ }
+ 
+ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
+ {
+     char str[8], *p = str;
+     int res;
++    JSRegExp *re;
+ 
+     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
+         return JS_ThrowTypeErrorNotAnObject(ctx);
+ 
++    re = sandbox_regexp_plain_flags(ctx, this_val);
++    if (re) {
++        int i, re_flags = lre_get_flags(str8(re->bytecode));
++        for(i = 0; i < SANDBOX_RE_FLAG_COUNT; i++) {
++            if (re_flags & sandbox_re_flag_info[i].mask)
++                *p++ = sandbox_re_flag_info[i].letter;
++        }
++        goto done;
++    }
++
+     res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "hasIndices"));
+     if (res < 0)
+         goto exception;
+@@ -46229,6 +46568,7 @@
+         goto exception;
+     if (res)
+         *p++ = 'y';
++ done:
+     if (p == str)
+         return js_empty_string(ctx->rt);
+     return js_new_string8_len(ctx, str, p - str);
+@@ -46335,9 +46675,13 @@
+     return string_buffer_end(b);
+ }
+ 
++#define SANDBOX_RE_INLINE_CAPTURES 8
++
+ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+ {
++    uint8_t *capture_buf[2 * SANDBOX_RE_INLINE_CAPTURES];
++    JSObject *res;
+     JSRegExp *re = js_get_regexp(ctx, this_val, true);
+     JSString *str;
+     JSValue t, ret, str_val, obj, val, groups;
+@@ -46373,7 +46717,8 @@
+     }
+     str = JS_VALUE_GET_STRING(str_val);
+     capture_count = lre_get_capture_count(re_bytecode);
+-    if (capture_count > 0) {
++    capture = capture_buf;
++    if (capture_count > SANDBOX_RE_INLINE_CAPTURES) {
+         capture = js_malloc(ctx, sizeof(capture[0]) * capture_count * 2);
+         if (!capture)
+             goto fail;
+@@ -46409,9 +46754,10 @@
+                                js_int32((capture[1] - str_buf) >> shift)) < 0)
+                 goto fail;
+         }
+-        obj = JS_NewArray(ctx);
++        obj = sandbox_regexp_new_result(ctx, capture_count);
+         if (JS_IsException(obj))
+             goto fail;
++        res = JS_VALUE_GET_OBJ(obj);
+         prop_flags = JS_PROP_C_W_E | JS_PROP_THROW;
+         group_name_ptr = lre_get_groupnames(re_bytecode);
+         if (group_name_ptr) {
+@@ -46495,24 +46841,16 @@
+                 }
+             }
+ 
+-            if (JS_DefinePropertyValueUint32(ctx, obj, i, val, prop_flags) < 0)
+-                goto fail;
++            res->u.array.u.values[i] = val;
++            res->u.array.count = i + 1;
+         }
+ 
+-        t = groups, groups = JS_UNDEFINED;
+-        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_groups,
+-                                   t, prop_flags) < 0) {
+-            goto fail;
+-        }
+-
+-        t = js_int32((capture[0] - str_buf) >> shift);
+-        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_index, t, prop_flags) < 0)
+-            goto fail;
++        /* length, groups, index, input: sandbox_regexp_init_result_shape */
++        res->prop[0].u.value = js_int32(capture_count);
++        res->prop[1].u.value = groups, groups = JS_UNDEFINED;
++        res->prop[2].u.value = js_int32((capture[0] - str_buf) >> shift);
++        res->prop[3].u.value = str_val, str_val = JS_UNDEFINED;
+ 
+-        t = str_val, str_val = JS_UNDEFINED;
+-        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_input, t, prop_flags) < 0)
+-            goto fail;
+-
+         if (!JS_IsUndefined(indices)) {
+             t = indices_groups, indices_groups = JS_UNDEFINED;
+             if (JS_DefinePropertyValue(ctx, indices, JS_ATOM_groups,
+@@ -46534,7 +46872,8 @@
+     JS_FreeValue(ctx, str_val);
+     JS_FreeValue(ctx, groups);
+     JS_FreeValue(ctx, obj);
+-    js_free(ctx, capture);
++    if (capture != capture_buf)
++        js_free(ctx, capture);
+     return ret;
+ }
+ 
+@@ -46636,12 +46975,267 @@
+     js_free(ctx, capture);
+     string_buffer_free(b);
+     return JS_EXCEPTION;
++}
++
++/* Регулярка, на которой встроенный алгоритм не зовёт код скрипта: exec
++ * встроенный, lastIndex — записываемое целое. Состояние проверяется после
++ * всех шагов, где код скрипта ещё мог исполняться. */
++static JSRegExp *sandbox_regexp_plain_exec(JSContext *ctx, JSValueConst obj)
++{
++    JSRegExp *re;
++    JSObject *p, *proto;
++    JSProperty *pr;
++    JSShapeProperty *prs;
++
++    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
++        return NULL;
++    re = sandbox_regexp_bare(ctx, obj);
++    if (!re)
++        return NULL;
++    p = JS_VALUE_GET_OBJ(obj);
++    if (JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
++        !(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE))
++        return NULL;
++    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]);
++    prs = find_own_property(&pr, proto, JS_ATOM_exec);
++    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
++        !JS_IsCFunction(ctx, pr->u.value, js_regexp_exec, 0))
++        return NULL;
++    return re;
++}
++
++static int sandbox_regexp_last_index(JSValueConst rx)
++{
++    return max_int(JS_VALUE_GET_INT(JS_VALUE_GET_OBJ(rx)->prop[0].u.value), 0);
+ }
+ 
++static void sandbox_regexp_set_last_index(JSValueConst rx, int index)
++{
++    JS_VALUE_GET_OBJ(rx)->prop[0].u.value = js_int32(index);
++}
++
++/* Поиск по строке без построения массива-результата на каждое совпадение. */
++typedef struct {
++    const uint8_t *bytecode;
++    JSString *str;
++    uint8_t *str_buf;
++    uint8_t **capture;
++    uint8_t *capture_buf[2 * SANDBOX_RE_INLINE_CAPTURES];
++    int capture_count;
++    int start, end; /* границы последнего совпадения */
++} SandboxMatcher;
++
++static int sandbox_matcher_init(JSContext *ctx, SandboxMatcher *m,
++                                JSRegExp *re, JSString *str)
++{
++    m->bytecode = str8(re->bytecode);
++    m->str = str;
++    m->str_buf = strv(str);
++    m->capture = m->capture_buf;
++    m->capture_count = lre_get_capture_count(m->bytecode);
++    if (m->capture_count > SANDBOX_RE_INLINE_CAPTURES) {
++        m->capture = js_malloc(ctx, sizeof(m->capture[0]) * m->capture_count * 2);
++        if (!m->capture)
++            return -1;
++    }
++    return 0;
++}
++
++static void sandbox_matcher_free(JSContext *ctx, SandboxMatcher *m)
++{
++    if (m->capture != m->capture_buf)
++        js_free(ctx, m->capture);
++}
++
++/* Цена поиска в тиках опроса срока: циклы ниже не возвращаются в
++ * интерпретатор, а lre_exec начинает свой счётчик заново в каждом вызове. */
++#define SANDBOX_RE_SEARCH_TICKS 1000
++
++/* 1 — совпадение с позиции index или дальше, 0 — нет, -1 — исключение.
++ * search — искать дальше index и регулярку с флагом y. */
++static int sandbox_matcher_run(JSContext *ctx, SandboxMatcher *m, int64_t index,
++                               bool search)
++{
++    int rc, shift = m->str->is_wide_char;
++
++    if (SANDBOX_CHARGE(ctx, SANDBOX_RE_SEARCH_TICKS))
++        return -1;
++    if (index > m->str->len)
++        return 0;
++    rc = (search ? lre_search : lre_exec)(m->capture, m->bytecode, m->str_buf,
++                                          index, m->str->len, shift, ctx);
++    if (rc < 0) {
++        if (rc == LRE_RET_TIMEOUT)
++            JS_ThrowInterrupted(ctx);
++        else
++            JS_ThrowInternalError(ctx, "out of memory in regexp execution");
++        return -1;
++    }
++    if (rc == 1) {
++        m->start = (m->capture[0] - m->str_buf) >> shift;
++        m->end = (m->capture[1] - m->str_buf) >> shift;
++    }
++    return rc;
++}
++
++static JSValue sandbox_matcher_capture(JSContext *ctx, SandboxMatcher *m, int i)
++{
++    uint8_t **c = &m->capture[2 * i];
++    int shift = m->str->is_wide_char;
++
++    if (!c[0] || !c[1])
++        return JS_UNDEFINED;
++    return js_sub_string(ctx, m->str, (c[0] - m->str_buf) >> shift,
++                         (c[1] - m->str_buf) >> shift);
++}
++
++/* re.test(str) для sandbox_regexp_plain_exec; -1 — исключение. */
++static int sandbox_regexp_test(JSContext *ctx, JSValueConst rx, JSRegExp *re,
++                               JSString *str)
++{
++    SandboxMatcher m;
++    int ret;
++    bool moves = (lre_get_flags(str8(re->bytecode)) &
++                  (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) != 0;
++
++    if (sandbox_matcher_init(ctx, &m, re, str))
++        return -1;
++    ret = sandbox_matcher_run(ctx, &m, moves ? sandbox_regexp_last_index(rx) : 0, false);
++    if (moves && ret >= 0)
++        sandbox_regexp_set_last_index(rx, ret ? m.end : 0);
++    sandbox_matcher_free(ctx, &m);
++    return ret;
++}
++
++/* str.match(re) с флагом g для sandbox_regexp_plain_exec. */
++static JSValue sandbox_regexp_match_all(JSContext *ctx, JSValueConst rx, JSRegExp *re,
++                                        JSString *str, bool full_unicode)
++{
++    SandboxMatcher m;
++    JSValue arr = JS_NULL, s;
++    int64_t index = 0;
++    uint32_t n = 0;
++    int ret;
++
++    if (sandbox_matcher_init(ctx, &m, re, str))
++        return JS_EXCEPTION;
++    while ((ret = sandbox_matcher_run(ctx, &m, index, false)) > 0) {
++        if (n == 0) {
++            arr = JS_NewArray(ctx);
++            if (JS_IsException(arr))
++                goto fail;
++        }
++        s = js_sub_string(ctx, str, m.start, m.end);
++        if (JS_IsException(s) ||
++            JS_DefinePropertyValueUint32(ctx, arr, n++, s, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
++            goto fail;
++        index = m.end;
++        if (m.start == m.end)
++            index = string_advance_index(str, index, full_unicode);
++    }
++    if (ret < 0)
++        goto fail;
++    sandbox_regexp_set_last_index(rx, 0);
++    sandbox_matcher_free(ctx, &m);
++    return arr;
++ fail:
++    sandbox_matcher_free(ctx, &m);
++    JS_FreeValue(ctx, arr);
++    return JS_EXCEPTION;
++}
++
++/* str.replace(re, rep) для sandbox_regexp_plain_exec, когда rep — строка без
++ * подстановок. Без флага g заменяет первое совпадение; флаг y без g сюда не
++ * попадает. */
++static JSValue sandbox_regexp_replace(JSContext *ctx, JSValueConst rx, JSRegExp *re,
++                                      JSString *str, JSString *rep,
++                                      bool global, bool full_unicode)
++{
++    SandboxMatcher m;
++    StringBuffer b_s, *b = &b_s;
++    int64_t index = 0;
++    int ret, next = 0;
++
++    if (sandbox_matcher_init(ctx, &m, re, str))
++        return JS_EXCEPTION;
++    string_buffer_init(ctx, b, 0);
++    while ((ret = sandbox_matcher_run(ctx, &m, index, false)) > 0) {
++        if (string_buffer_concat(b, str, next, m.start) ||
++            string_buffer_concat(b, rep, 0, rep->len))
++            goto fail;
++        next = m.end;
++        if (!global)
++            break;
++        index = m.end;
++        if (m.start == m.end)
++            index = string_advance_index(str, index, full_unicode);
++    }
++    if (ret < 0 || string_buffer_concat(b, str, next, str->len))
++        goto fail;
++    if (global)
++        sandbox_regexp_set_last_index(rx, 0);
++    sandbox_matcher_free(ctx, &m);
++    return string_buffer_end(b);
++ fail:
++    sandbox_matcher_free(ctx, &m);
++    string_buffer_free(b);
++    return JS_EXCEPTION;
++}
++
++static int sandbox_split_push(JSContext *ctx, JSValueConst arr, int64_t *plen, JSValue s)
++{
++    if (JS_IsException(s))
++        return -1;
++    return JS_DefinePropertyValueInt64(ctx, arr, (*plen)++, s,
++                                       JS_PROP_C_W_E | JS_PROP_THROW) < 0 ? -1 : 0;
++}
++
++/* Цикл str.split(re) по непустой строке: splitter построен встроенным
++ * конструктором и прошёл sandbox_regexp_plain_exec. Заполняет arr. */
++static int sandbox_regexp_split(JSContext *ctx, JSRegExp *splitter, JSString *str,
++                                JSValueConst arr, uint32_t lim, bool full_unicode)
++{
++    SandboxMatcher m;
++    int64_t len = 0, index = 0;
++    int i, ret, p = 0;
++
++    if (sandbox_matcher_init(ctx, &m, splitter, str))
++        return -1;
++    while (index < str->len) {
++        ret = sandbox_matcher_run(ctx, &m, index, true);
++        if (ret < 0)
++            goto done;
++        if (ret == 0 || m.start >= str->len)
++            break;
++        if (m.end == p) {
++            index = string_advance_index(str, m.start, full_unicode);
++            continue;
++        }
++        ret = sandbox_split_push(ctx, arr, &len, js_sub_string(ctx, str, p, m.start));
++        if (ret < 0 || len == lim)
++            goto done;
++        for(i = 1; i < m.capture_count; i++) {
++            ret = sandbox_split_push(ctx, arr, &len, sandbox_matcher_capture(ctx, &m, i));
++            if (ret < 0 || len == lim)
++                goto done;
++        }
++        index = p = m.end;
++    }
++    ret = sandbox_split_push(ctx, arr, &len, js_sub_string(ctx, str, p, str->len));
++ done:
++    sandbox_matcher_free(ctx, &m);
++    return ret;
++}
++
+ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+ {
+     JSValue method, ret;
+ 
++    if (JS_IsString(s) && sandbox_regexp_plain_exec(ctx, r)) {
++        if (SANDBOX_CHARGE(ctx, SANDBOX_RE_SEARCH_TICKS))
++            return JS_EXCEPTION;
++        return js_regexp_exec(ctx, r, 1, &s);
++    }
+     method = JS_GetProperty(ctx, r, JS_ATOM_exec);
+     if (JS_IsException(method))
+         return method;
+@@ -46664,7 +47258,12 @@
+ {
+     JSValue val;
+     bool ret;
++    JSRegExp *re = JS_IsString(argv[0]) ? sandbox_regexp_plain_exec(ctx, this_val) : NULL;
+ 
++    if (re) {
++        int res = sandbox_regexp_test(ctx, this_val, re, JS_VALUE_GET_STRING(argv[0]));
++        return res < 0 ? JS_EXCEPTION : js_bool(res);
++    }
+     val = JS_RegExpExec(ctx, this_val, argv[0]);
+     if (JS_IsException(val))
+         return JS_EXCEPTION;
+@@ -46681,6 +47280,7 @@
+     JSValue A, S, flags, result, matchStr;
+     int global, n, fullUnicode, isEmpty;
+     JSString *p;
++    JSRegExp *re;
+ 
+     if (!JS_IsObject(rx))
+         return JS_ThrowTypeErrorNotAnObject(ctx);
+@@ -46712,6 +47312,12 @@
+ 
+         if (JS_SetProperty(ctx, rx, JS_ATOM_lastIndex, js_int32(0)) < 0)
+             goto exception;
++        re = sandbox_regexp_plain_exec(ctx, rx);
++        /* flags мог быть переопределён и разойтись с байткодом. */
++        if (re && (lre_get_flags(str8(re->bytecode)) & LRE_FLAG_GLOBAL)) {
++            A = sandbox_regexp_match_all(ctx, rx, re, JS_VALUE_GET_STRING(S), fullUnicode);
++            goto done;
++        }
+         A = JS_NewArray(ctx);
+         if (JS_IsException(A))
+             goto exception;
+@@ -46745,6 +47351,7 @@
+             A = JS_NULL;
+         }
+     }
++ done:
+     JS_FreeValue(ctx, result);
+     JS_FreeValue(ctx, flags);
+     JS_FreeValue(ctx, S);
+@@ -47002,6 +47609,7 @@
+     int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
+     uint32_t nCaptures;
+     int64_t position;
++    JSRegExp *re;
+ 
+     if (!JS_IsObject(rx))
+         return JS_ThrowTypeErrorNotAnObject(ctx);
+@@ -47049,6 +47657,18 @@
+             goto exception;
+     }
+ 
++    /* Строка замены без подстановок: результаты exec не нужны. Липкая
++     * регулярка без флага g начинает с lastIndex, она идёт общим путём. */
++    re = rp && string_indexof_char(rp, '$', 0) < 0 ? sandbox_regexp_plain_exec(ctx, rx) : NULL;
++    if (re) {
++        int re_flags = lre_get_flags(str8(re->bytecode));
++        bool re_global = (re_flags & LRE_FLAG_GLOBAL) != 0;
++        /* flags мог быть переопределён и разойтись с байткодом. */
++        if (is_global == re_global && (is_global || !(re_flags & LRE_FLAG_STICKY))) {
++            res = sandbox_regexp_replace(ctx, rx, re, sp, rp, is_global, fullUnicode);
++            goto done;
++        }
++    }
+     if (rp && rp->len == 0 && is_global && js_is_standard_regexp(ctx, rx)) {
+         /* use faster version for simple cases */
+         res = JS_RegExpDelete(ctx, rx, str);
+@@ -47250,6 +47870,7 @@
+     JSString *strp;
+     uint32_t lim, size, p, q;
+     int unicodeMatching;
++    JSRegExp *re;
+     int64_t lengthA, e, numberOfCaptures, i;
+ 
+     if (!JS_IsObject(rx))
+@@ -47302,6 +47923,12 @@
+             goto exception;
+         if (JS_IsNull(z))
+             goto add_tail;
++        goto done;
++    }
++    re = sandbox_regexp_plain_exec(ctx, splitter);
++    if (re && (lre_get_flags(str8(re->bytecode)) & LRE_FLAG_STICKY)) {
++        if (sandbox_regexp_split(ctx, re, strp, A, lim, unicodeMatching))
++            goto exception;
+         goto done;
+     }
+     while (q < size) {
+@@ -47417,6 +48044,7 @@
+     ctx->class_proto[JS_CLASS_REGEXP] = JS_NewObject(ctx);
+     JS_SetPropertyFunctionList(ctx, ctx->class_proto[JS_CLASS_REGEXP], js_regexp_proto_funcs,
+                                countof(js_regexp_proto_funcs));
++    sandbox_regexp_init_flags(ctx);
+     obj = JS_NewGlobalCConstructor(ctx, "RegExp", js_regexp_constructor, 2,
+                                    ctx->class_proto[JS_CLASS_REGEXP]);
+     ctx->regexp_ctor = js_dup(obj);
+--- a/libregexp-opcode.h
++++ b/libregexp-opcode.h
+@@ -54,5 +54,7 @@
+ DEF(check_advance, 1) /* pop one stack element and check that it is different from the character position */
+ DEF(prev, 1) /* go to the previous char */
+ DEF(simple_greedy_quant, 17)
++DEF(range_map, 3) /* range + карта начала Unicode, variable length */
++DEF(range32_map, 3) /* range32 + карта, variable length */
+ 
+ #endif /* DEF */
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -313,6 +313,9 @@
+             val = get_u32(buf + pos + 1);
+             printf(" %d", val);
+             break;
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             {
+                 int n, i;
+@@ -324,6 +327,9 @@
+                 }
+             }
+             break;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             {
+                 int n, i;
+@@ -787,16 +793,38 @@
+     }
+     *pp = p;
+     return c;
++}
++
++/* Карта начала Unicode для больших классов (\p{L}, \s): латиница и кириллица
++ * проверяются одним битом, а не двоичным поиском по диапазонам. Карта лежит
++ * после диапазонов, чтобы те читались одинаково с ней и без неё. */
++#define RE_MAP_CHARS 0x500
++#define RE_MAP_BYTES (RE_MAP_CHARS / 8)
++#define RE_MAP_MIN_RANGES 8
++
++static void re_emit_range_map(REParseState *s, const CharRange *cr)
++{
++    uint8_t map[RE_MAP_BYTES] = { 0 };
++    uint32_t c;
++    int i;
++
++    for(i = 0; i < cr->len; i += 2) {
++        for(c = cr->points[i]; c < cr->points[i + 1] && c < RE_MAP_CHARS; c++)
++            map[c >> 3] |= 1 << (c & 7);
++    }
++    dbuf_put(&s->byte_code, map, sizeof(map));
+ }
+ 
+ static int re_emit_range(REParseState *s, const CharRange *cr)
+ {
+     int len, i;
+     uint32_t high;
++    bool has_map;
+ 
+     len = (unsigned)cr->len / 2;
+     if (len >= 65535)
+         return re_parse_error(s, "too many ranges");
++    has_map = len >= RE_MAP_MIN_RANGES;
+     if (len == 0) {
+         /* not sure it can really happen. Emit a match that is always
+            false */
+@@ -808,7 +836,7 @@
+         if (high <= 0xffff) {
+             /* can use 16 bit ranges with the conversion that 0xffff =
+                infinity */
+-            re_emit_op_u16(s, REOP_range, len);
++            re_emit_op_u16(s, has_map ? REOP_range_map : REOP_range, len);
+             for(i = 0; i < cr->len; i += 2) {
+                 dbuf_put_u16(&s->byte_code, cr->points[i]);
+                 high = cr->points[i + 1] - 1;
+@@ -817,12 +845,14 @@
+                 dbuf_put_u16(&s->byte_code, high);
+             }
+         } else {
+-            re_emit_op_u16(s, REOP_range32, len);
++            re_emit_op_u16(s, has_map ? REOP_range32_map : REOP_range32, len);
+             for(i = 0; i < cr->len; i += 2) {
+                 dbuf_put_u32(&s->byte_code, cr->points[i]);
+                 dbuf_put_u32(&s->byte_code, cr->points[i + 1] - 1);
+             }
+         }
++        if (has_map)
++            re_emit_range_map(s, cr);
+     }
+     return 0;
+ }
+@@ -964,10 +994,16 @@
+         opcode = bc_buf[pos];
+         len = reopcode_info[opcode].size;
+         switch(opcode) {
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             goto simple_char;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -1018,10 +1054,16 @@
+         opcode = bc_buf[pos];
+         len = reopcode_info[opcode].size;
+         switch(opcode) {
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             goto simple_char;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -1806,10 +1848,16 @@
+             assert(stack_size > 0);
+             stack_size--;
+             break;
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             break;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -2048,6 +2096,8 @@
+     uint8_t *state_stack;
+     size_t state_stack_size;
+     size_t state_stack_len;
++    /* Первые состояния — без аллокатора: большинству вызовов их хватает. */
++    uint64_t state_inline[64];
+ } REExecContext;
+ 
+ static int push_state(REExecContext *s,
+@@ -2066,7 +2116,13 @@
+         new_size = s->state_stack_size * 3 / 2;
+         if (new_size < 8)
+             new_size = 8;
+-        new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->state_size);
++        if (s->state_stack == (uint8_t *)s->state_inline) {
++            new_stack = lre_realloc(s->opaque, NULL, new_size * s->state_size);
++            if (new_stack)
++                memcpy(new_stack, s->state_stack, s->state_stack_len * s->state_size);
++        } else {
++            new_stack = lre_realloc(s->opaque, s->state_stack, new_size * s->state_size);
++        }
+         if (!new_stack)
+             return -1;
+         s->state_stack_size = new_size;
+@@ -2096,8 +2152,99 @@
+             return LRE_RET_TIMEOUT;
+     }
+     return 0;
++}
++
++/* Длина инструкции, которая читает ровно один символ; 0 — другая. */
++static size_t lre_char_op_size(const uint8_t *pc)
++{
++    switch(*pc) {
++    case REOP_char8:
++    case REOP_char16:
++    case REOP_char32:
++    case REOP_dot:
++    case REOP_any:
++        return reopcode_info[*pc].size;
++    case REOP_range:
++        return 3 + 4 * get_u16(pc + 1);
++    case REOP_range_map:
++        return 3 + 4 * get_u16(pc + 1) + RE_MAP_BYTES;
++    case REOP_range32:
++        return 3 + 8 * get_u16(pc + 1);
++    case REOP_range32_map:
++        return 3 + 8 * get_u16(pc + 1) + RE_MAP_BYTES;
++    default:
++        return 0;
++    }
+ }
+ 
++/* Подходит ли символ c инструкции pc из lre_char_op_size. То же сравнение, что
++ * в lre_exec_backtrack. */
++static force_inline bool lre_char_matches(const REExecContext *s, const uint8_t *pc,
++                                          uint32_t c)
++{
++    uint32_t idx_min, idx_max, idx;
++
++    switch(*pc) {
++    case REOP_any:
++        return true;
++    case REOP_dot:
++        return !is_line_terminator(c);
++    }
++    if (s->ignore_case)
++        c = lre_canonicalize(c, s->is_unicode);
++    switch(*pc) {
++    case REOP_char8:
++        return c == get_u8(pc + 1);
++    case REOP_char16:
++        return c == get_u16(pc + 1);
++    case REOP_char32:
++        return c == get_u32(pc + 1);
++    case REOP_range_map:
++        if (c < RE_MAP_CHARS)
++            return (pc[3 + 4 * get_u16(pc + 1) + (c >> 3)] >> (c & 7)) & 1;
++        /* fallthrough */
++    case REOP_range:
++        idx_max = get_u16(pc + 1) - 1;
++        pc += 3;
++        if (c < get_u16(pc))
++            return false;
++        /* 0xffff in for last value means +infinity */
++        if (c >= 0xffff)
++            return get_u16(pc + idx_max * 4 + 2) == 0xffff;
++        for (idx_min = 0; idx_min <= idx_max;) {
++            idx = (idx_min + idx_max) / 2;
++            if (c < get_u16(pc + idx * 4)) {
++                if (idx == 0)
++                    return false;
++                idx_max = idx - 1;
++            } else if (c > get_u16(pc + idx * 4 + 2))
++                idx_min = idx + 1;
++            else
++                return true;
++        }
++        return false;
++    case REOP_range32_map:
++        if (c < RE_MAP_CHARS)
++            return (pc[3 + 8 * get_u16(pc + 1) + (c >> 3)] >> (c & 7)) & 1;
++        /* fallthrough */
++    default: /* REOP_range32 */
++        idx_max = get_u16(pc + 1) - 1;
++        pc += 3;
++        for (idx_min = 0; idx_min <= idx_max;) {
++            idx = (idx_min + idx_max) / 2;
++            if (c < get_u32(pc + idx * 8)) {
++                if (idx == 0)
++                    return false;
++                idx_max = idx - 1;
++            } else if (c > get_u32(pc + idx * 8 + 4))
++                idx_min = idx + 1;
++            else
++                return true;
++        }
++        return false;
++    }
++}
++
+ /* return 1 if match, 0 if not match or < 0 if error. */
+ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+                                    StackInt *stack, int stack_len,
+@@ -2475,6 +2622,15 @@
+                 pc += 8 * n;
+             }
+             break;
++        case REOP_range_map:
++        case REOP_range32_map:
++            if (cptr >= cbuf_end)
++                goto no_match;
++            GET_CHAR(c, cptr, cbuf_end, cbuf_type);
++            if (!lre_char_matches(s, pc - 1, c))
++                goto no_match;
++            pc += lre_char_op_size(pc - 1) - 1;
++            break;
+         case REOP_prev:
+             /* go to the previous char */
+             if (cptr == s->cbuf)
+@@ -2496,7 +2652,23 @@
+                 pc += (int)next_pos;
+ 
+                 q = 0;
+-                for(;;) {
++                /* Повтор одного символа — цикл на месте, без вызова
++                   интерпретатора на каждый символ. */
++                val = lre_char_op_size(pc1);
++                if (val != 0 && pc1[val] == REOP_match) {
++                    while (cptr < cbuf_end) {
++                        const uint8_t *cptr1 = cptr;
++                        if (lre_poll_timeout(s))
++                            return LRE_RET_TIMEOUT;
++                        GET_CHAR(c, cptr1, cbuf_end, cbuf_type);
++                        if (!lre_char_matches(s, pc1, c))
++                            break;
++                        cptr = cptr1;
++                        q++;
++                        if (q >= quant_max && quant_max != INT32_MAX)
++                            break;
++                    }
++                } else for(;;) {
+                     if (lre_poll_timeout(s))
+                         return LRE_RET_TIMEOUT;
+                     res = lre_exec_backtrack(s, capture, stack, stack_len,
+@@ -2526,16 +2698,161 @@
+             break;
+         default:
+             abort();
++        }
++    }
++}
++
++/* Пролог, который lre_compile ставит перед телом нелипкой регулярки:
++ * перебор позиций начала. */
++#define RE_SCAN_PROLOGUE_LEN (5 + 1 + 5)
++
++/* С чего может начаться совпадение: набор инструкций, одна из которых первой
++ * прочтёт символ. Набор может быть шире настоящего, но не уже. */
++#define RE_FIRST_OPS_MAX 8
++#define RE_FIRST_STEPS_MAX 64
++
++typedef struct {
++    const uint8_t *ops[RE_FIRST_OPS_MAX];
++    int count;  /* 0 — отсева нет */
++    int steps;
++    bool anchored; /* совпадение бывает только в начале строки */
++} REFirstChars;
++
++/* Собирает первые инструкции всех путей из pc; false — набор не построить:
++ * путь доходит до конца без символа (пустое совпадение), подходит любой символ
++ * или разбор слишком длинный. Проверки нулевой ширины пропускаются: они могут
++ * только сузить набор. */
++static bool lre_collect_first(const uint8_t *pc, REFirstChars *f)
++{
++    for(;;) {
++        if (++f->steps > RE_FIRST_STEPS_MAX)
++            return false;
++        switch(*pc) {
++        case REOP_save_start:
++        case REOP_save_end:
++            pc += 2;
++            break;
++        case REOP_save_reset:
++            pc += 3;
++            break;
++        case REOP_line_start:
++        case REOP_line_end:
++        case REOP_word_boundary:
++        case REOP_not_word_boundary:
++        case REOP_push_char_pos:
++            pc += 1;
++            break;
++        case REOP_push_i32:
++            pc += 5;
++            break;
++        case REOP_goto:
++        case REOP_lookahead:
++        case REOP_negative_lookahead:
++            /* Тело просмотра вперёд или назад пропускается целиком. */
++            pc += 5 + (int)get_u32(pc + 1);
++            break;
++        case REOP_split_goto_first:
++        case REOP_split_next_first:
++            if (!lre_collect_first(pc + 5 + (int)get_u32(pc + 1), f))
++                return false;
++            pc += 5;
++            break;
++        case REOP_simple_greedy_quant:
++            if (get_u32(pc + 5) == 0 && /* quant_min */
++                !lre_collect_first(pc + 17 + (int)get_u32(pc + 1), f))
++                return false;
++            pc += 17;
++            break;
++        case REOP_char8:
++        case REOP_char16:
++        case REOP_char32:
++        case REOP_dot:
++        case REOP_range:
++        case REOP_range32:
++        case REOP_range_map:
++        case REOP_range32_map:
++            if (f->count == RE_FIRST_OPS_MAX)
++                return false;
++            f->ops[f->count++] = pc;
++            return true;
++        default: /* match, any, обратная ссылка, конец тела повтора */
++            return false;
++        }
++    }
++}
++
++static void lre_analyze_first(const REExecContext *s, const uint8_t *pc, REFirstChars *f)
++{
++    const uint8_t *p = pc;
++
++    f->count = f->steps = 0;
++    while (*p == REOP_save_start)
++        p += 2;
++    f->anchored = *p == REOP_line_start && !s->multi_line;
++    if (!f->anchored && !lre_collect_first(pc, f))
++        f->count = 0;
++}
++
++static force_inline bool lre_first_matches(const REExecContext *s, const REFirstChars *f,
++                                           uint32_t c)
++{
++    int i;
++
++    for(i = 0; i < f->count; i++) {
++        if (lre_char_matches(s, f->ops[i], c))
++            return true;
++    }
++    return false;
++}
++
++/* Перебор позиций начала: то же, что исполнение пролога, но без записи
++ * состояния на каждый символ и с отсевом позиций по первому символу. */
++static int lre_exec_scan(REExecContext *s, uint8_t **capture, StackInt *stack,
++                         const uint8_t *pc, const uint8_t *cptr)
++{
++    const uint8_t *cbuf_end = s->cbuf_end, *next;
++    int ret, cbuf_type = s->cbuf_type;
++    bool analyzed = false;
++    REFirstChars first;
++    uint32_t c;
++
++    for(;;) {
++        ret = lre_exec_backtrack(s, capture, stack, 0, pc, cptr, false);
++        if (ret != 0)
++            return ret;
++        if (!analyzed) {
++            lre_analyze_first(s, pc, &first);
++            analyzed = true;
+         }
++        if (first.anchored || cptr >= cbuf_end)
++            return 0;
++        GET_CHAR(c, cptr, cbuf_end, cbuf_type);
++        if (lre_poll_timeout(s))
++            return LRE_RET_TIMEOUT;
++        if (first.count) {
++            for(;;) {
++                if (cptr >= cbuf_end)
++                    return 0;
++                next = cptr;
++                GET_CHAR(c, next, cbuf_end, cbuf_type);
++                if (lre_first_matches(s, &first, c))
++                    break;
++                cptr = next;
++                if (lre_poll_timeout(s))
++                    return LRE_RET_TIMEOUT;
++            }
++        }
++        /* Неудачная попытка могла оставить свои группы. */
++        memset(capture, 0, sizeof(capture[0]) * 2 * s->capture_count);
+     }
+ }
+ 
+ /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
+    starting position of the match and must be such as 0 <= cindex <=
+    clen. */
+-int lre_exec(uint8_t **capture,
+-             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+-             int cbuf_type, void *opaque)
++static int lre_exec_mode(uint8_t **capture,
++                         const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++                         int cbuf_type, void *opaque, bool scan_sticky)
+ {
+     REExecContext s_s, *s = &s_s;
+     int re_flags, i, alloca_size, ret;
+@@ -2558,20 +2875,43 @@
+     s->state_size = sizeof(REExecState) +
+         s->capture_count * sizeof(capture[0]) * 2 +
+         s->stack_size_max * sizeof(stack_buf[0]);
+-    s->state_stack = NULL;
++    s->state_stack = (uint8_t *)s->state_inline;
+     s->state_stack_len = 0;
+-    s->state_stack_size = 0;
++    s->state_stack_size = sizeof(s->state_inline) / s->state_size;
+ 
+     for(i = 0; i < s->capture_count * 2; i++)
+         capture[i] = NULL;
+     alloca_size = s->stack_size_max * sizeof(stack_buf[0]);
+     stack_buf = alloca(alloca_size);
+-    ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf + RE_HEADER_LEN,
+-                             cbuf + (cindex << cbuf_type), false);
+-    lre_realloc(s->opaque, s->state_stack, 0);
++    bc_buf += RE_HEADER_LEN;
++    cbuf += cindex << cbuf_type;
++    if (!(re_flags & LRE_FLAG_STICKY))
++        ret = lre_exec_scan(s, capture, stack_buf, bc_buf + RE_SCAN_PROLOGUE_LEN, cbuf);
++    else if (scan_sticky)
++        ret = lre_exec_scan(s, capture, stack_buf, bc_buf, cbuf);
++    else
++        ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf, cbuf, false);
++    if (s->state_stack != (uint8_t *)s->state_inline)
++        lre_realloc(s->opaque, s->state_stack, 0);
+     return ret;
+ }
+ 
++int lre_exec(uint8_t **capture,
++             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++             int cbuf_type, void *opaque)
++{
++    return lre_exec_mode(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque, false);
++}
++
++/* То же, но и регулярка с флагом y ищется с позиции cindex и дальше: split
++ * пробует её на каждой позиции по очереди. */
++int lre_search(uint8_t **capture,
++               const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++               int cbuf_type, void *opaque)
++{
++    return lre_exec_mode(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque, true);
++}
++
+ int lre_get_capture_count(const uint8_t *bc_buf)
+ {
+     return bc_buf[RE_HEADER_CAPTURE_COUNT];
+@@ -2630,19 +2970,25 @@
+             switch (*p) {
+             case REOP_save_reset: // has two 8 bit arguments
+                 break;
++            case REOP_range32_map:
+             case REOP_range32: // variable length
+                 nw = get_u16(&p[1]);  // number of pairs of uint32_t
+                 if (is_byte_swapped)
+                     n = bswap16(n);
+                 for (r = 3 + 8 * nw; n < r; n += 4)
+                     inplace_bswap32(&p[n]);
++                if (*p == REOP_range32_map)
++                    n += RE_MAP_BYTES;
+                 goto doswap16;
++            case REOP_range_map:
+             case REOP_range: // variable length
+                 nw = get_u16(&p[1]);  // number of pairs of uint16_t
+                 if (is_byte_swapped)
+                     n = bswap16(n);
+                 for (r = 3 + 4 * nw; n < r; n += 2)
+                     inplace_bswap16(&p[n]);
++                if (*p == REOP_range_map)
++                    n += RE_MAP_BYTES;
+                 goto doswap16;
+             default:
+             doswap16:
+--- a/libregexp.h
++++ b/libregexp.h
+@@ -56,6 +56,10 @@
+              const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+              int cbuf_type, void *opaque);
+ 
++int lre_search(uint8_t **capture,
++               const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++               int cbuf_type, void *opaque);
++
+ int lre_parse_escape(const uint8_t **pp, int allow_utf16);
+ bool lre_is_space(int c);
+ 
+--- a/libunicode.c
++++ b/libunicode.c
+@@ -238,6 +238,19 @@
+                 c = c - 'a' + 'A';
+             }
+         }
++    } else if (c >= 0x400 && c < 0x460) {
++        /* Основная кириллица: пары букв на постоянном расстоянии. */
++        if (is_unicode) {
++            if (c < 0x410)
++                c += 0x50;
++            else if (c < 0x430)
++                c += 0x20;
++        } else {
++            if (c >= 0x450)
++                c -= 0x50;
++            else if (c >= 0x430)
++                c -= 0x20;
++        }
+     } else {
+         uint32_t v, code, len;
+         int idx, idx_min, idx_max;

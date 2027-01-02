@@ -396,6 +396,9 @@ stack overflow` и классифицируется как `script` (тест `T
 | `profile(ptr, len)` | отсчёт профилировщика: кадры стека; зовётся, только если хост шлёт такты |
 | `output(kind, ptr, len)` | выдача хосту: 0 — JSON результата, 1 — текст ошибки, 2 — стек, 3 — строка лога |
 
+Выдача результата — часть запуска: если при ней вышел срок или не хватило памяти на текст UTF-8, исход —
+`timeout` или `memory`, а не успех с пустым `Value`.
+
 Коды `call`: 0 — успех (ответ — JSON), 1 — ошибка тула (ответ — JSON `{"message", "code", "fields"?}`,
 гость бросает `Error` с этими полями, все перечисляемые; сообщение собирается без буфера на 256 байт `JS_ThrowPlainError`), 2 —
 обрыв: превышен предел моста или хост вернул не `*ToolError`. При обрыве ответа нет, гость ничего не
@@ -598,10 +601,9 @@ stack overflow` и классифицируется как `script` (тест `T
    портит архив в копии кэша: подделки не запускаются, испорченный архив отвергается, а sha пересборки
    равен закоммиченному `qjs.wasm`;
 3. копирует исходники в `sandbox/build/src`, применяет патчи (`quickjs-sandbox.patch`, затем
-   `quickjs-profile.patch`, `quickjs-alloc.patch`), компилирует `clang --target=wasm32-wasip1 -O2`
+   `quickjs-profile.patch`, `quickjs-alloc.patch` и `quickjs-regexp.patch`), компилирует `clang --target=wasm32-wasip1 -O2`
    с `-ffile-prefix-map` и правками `SANDBOX_*`, линкует как reactor, прогоняет
-   `wasm-opt -O3 --strip-debug --strip-producers`. `NATIVE_CALL_TICKS` закреплён в скрипте (10 000) и
-   через окружение не меняется.
+   `wasm-opt -O3 --strip-debug --strip-producers`.
 
 В истории ветки коммит `276b1e1` несогласован: в нём `qjs.wasm`, собранный из исходников следующего
 коммита `8da49fc`, и его тесты падают. При `git bisect` его пропускайте (`git bisect skip 276b1e1`).

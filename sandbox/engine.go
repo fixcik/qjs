@@ -105,6 +105,7 @@ type Engine struct {
 	lastAllocPolls atomic.Uint32
 	lastPolls      atomic.Uint64
 	lastFromCode   atomic.Bool
+	lastRegExps    atomic.Uint32
 }
 
 // NewEngine компилирует qjs.wasm. Компиляция — самая дорогая часть
@@ -232,6 +233,7 @@ func (e *Engine) Run(ctx context.Context, req Request) (Result, error) {
 	e.lastLeaked.Store(inst.leaked)
 	e.lastAllocPolls.Store(inst.allocPolls)
 	e.lastFromCode.Store(inst.fromCode)
+	e.lastRegExps.Store(inst.regexps)
 	if inst.leaked != 0 || inst.flags != 0 || prof != nil {
 		// Рантайм освободился не целиком, или запуск упёрся в предел,
 		// срок или обрыв: пути отказа в C проверены хуже обычных, поэтому
@@ -338,21 +340,23 @@ func (e *Engine) release(inst *instance) {
 
 // instance — экземпляр модуля wasm. Используется одним запуском за раз.
 type instance struct {
-	mod     api.Module
-	alloc   api.Function
-	free    api.Function
-	runFn   api.Function
-	peak    api.Function
-	leak    api.Function
-	polls   api.Function
-	flagsFn api.Function
-	codeFn  api.Function
-	state   *runState
+	mod      api.Module
+	alloc    api.Function
+	free     api.Function
+	runFn    api.Function
+	peak     api.Function
+	leak     api.Function
+	polls    api.Function
+	flagsFn  api.Function
+	codeFn   api.Function
+	regexpFn api.Function
+	state    *runState
 
 	leaked     uint64
 	allocPolls uint32
 	flags      uint32 // sb_flags последнего запуска
 	fromCode   bool   // последний запуск загрузил скрипт из байткода
+	regexps    uint32 // сколько шаблонов регулярок он скомпилировал
 }
 
 func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModule) (*instance, error) {
@@ -373,6 +377,7 @@ func newInstance(ctx context.Context, rt wazero.Runtime, cm wazero.CompiledModul
 	inst.polls = mod.ExportedFunction("sb_alloc_polls")
 	inst.flagsFn = mod.ExportedFunction("sb_flags")
 	inst.codeFn = mod.ExportedFunction("sb_from_bytecode")
+	inst.regexpFn = mod.ExportedFunction("sb_regexp_compiles")
 	return inst, nil
 }
 
@@ -438,6 +443,9 @@ func (i *instance) run(ctx context.Context, p prepared, code bytecode, seed uint
 	}
 	if r, err := i.codeFn.Call(bg); err == nil {
 		i.fromCode = r[0] != 0
+	}
+	if r, err := i.regexpFn.Call(bg); err == nil {
+		i.regexps = uint32(r[0])
 	}
 	return int32(res[0]), nil
 }
