@@ -91,8 +91,8 @@ func instantiateHostModules(ctx context.Context, rt wazero.Runtime) error {
 }
 
 // hostInterrupt вызывается обработчиком прерываний QuickJS: примерно раз
-// в 10 000 шагов интерпретатора, после каждого вызова встроенной функции на C
-// и раз в 256 выделений памяти.
+// в 10 000 шагов интерпретатора, перед вызовами встроенных функций на C (тем
+// чаще, чем больше куча) и раз в 256 выделений памяти.
 func hostInterrupt(ctx context.Context, _ api.Module, stack []uint64) {
 	st := stateFrom(ctx)
 	if st != nil && st.expired() {

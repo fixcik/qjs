@@ -842,10 +842,10 @@
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
-+#ifdef SANDBOX_NATIVE_CALL_TICKS
-+        /* Функции на C не опрашивают прерывания; списываем за их вызов
-+           тики, чтобы цикл тяжёлых встроенных вызовов дошёл до обработчика. */
-+        caller_ctx->interrupt_counter -= SANDBOX_NATIVE_CALL_TICKS;
++#ifdef SANDBOX_NATIVE_CALL_POLL
++        /* Функции на C не опрашивают срок сами: пора ли спросить, решает sandbox.c. */
++        extern int sandbox_native_call_due(void);
++        if (sandbox_native_call_due() && __js_poll_interrupts(caller_ctx)) return JS_EXCEPTION;
 +#endif
          return call_func(caller_ctx, func_obj, this_obj, argc,
                           argv, flags);

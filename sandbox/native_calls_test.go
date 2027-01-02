@@ -1,0 +1,57 @@
+package sandbox_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/fixcik/qjs/sandbox"
+)
+
+// Вопрос хосту о сроке дороже самой короткой встроенной функции. Пока куча
+// мала, ни один вызов не займёт заметного времени, и вопросы идут раз в
+// несколько вызовов.
+func TestNativeCallsOnSmallHeapShareDeadlinePolls(t *testing.T) {
+	mustOK(t, sandbox.Request{Source: `let n = 0; for (let i = 0; i < 1e4; i++) n += Math.abs(-i); n`})
+	if polls := sandbox.LastPolls(testEngine); polls > 1000 || polls < 50 {
+		t.Fatalf("got %d polls for 10000 native calls, want one per several calls", polls)
+	}
+}
+
+// На большой куче один вызов идёт доли секунды (проход по массиву), и срок
+// проверяется перед каждым.
+func TestNativeCallsOnLargeHeapPollEveryTime(t *testing.T) {
+	mustOK(t, sandbox.Request{
+		Source: `const a = new Uint8Array(8 << 20); let n = 0; for (let i = 0; i < 300; i++) n += a.at(i); n`,
+	})
+	if polls := sandbox.LastPolls(testEngine); polls < 300 {
+		t.Fatalf("got %d polls for 300 native calls over an 8 MiB heap, want one per call", polls)
+	}
+}
+
+// После отказа по памяти, даже перехваченного, скрипт не вызовет ни одного
+// тула: ни после отказа внутри встроенной функции, ни после отказа в байткоде.
+func TestNoHostCallsAfterCaughtOutOfMemory(t *testing.T) {
+	for name, src := range map[string]string{
+		"in a native function": `try { "x".repeat(8 << 20) } catch {} tools.echo(1)`,
+		"in bytecode":          `let a = null; try { for (;;) a = {a, b: 1, c: 2} } catch {} a = null; tools.echo(1)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			_, err := run(t, sandbox.Request{
+				Source: src,
+				Tools:  []string{"echo"},
+				Host: sandbox.HostFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+					calls++
+					return json.RawMessage(`1`), nil
+				}),
+				Limits: sandbox.Limits{Memory: 4 << 20, Timeout: time.Minute},
+			})
+			wantKind(t, err, sandbox.KindMemory)
+			if calls != 0 {
+				t.Fatalf("the host was called %d times after the memory limit was hit", calls)
+			}
+		})
+	}
+}

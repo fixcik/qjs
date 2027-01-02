@@ -16,13 +16,6 @@
 
 #include "quickjs.h"
 
-/* После обрыва моста скрипт не должен выполнить ни одного вызова: флаг
- * aborted замечает опрос перед следующим вызовом функции на C, а он идёт
- * после каждого вызова только при плате в полный бюджет счётчика. */
-#if !defined(SANDBOX_NATIVE_CALL_TICKS) || SANDBOX_NATIVE_CALL_TICKS < 10000
-#error "SANDBOX_NATIVE_CALL_TICKS must be at least 10000"
-#endif
-
 #define IMPORT(name) __attribute__((import_module("sandbox"), import_name(name)))
 #define EXPORT(name) __attribute__((export_name(name)))
 
@@ -81,6 +74,7 @@ typedef struct {
     uint32_t allocs_since_poll;
     uint32_t alloc_polls; /* сколько раз аллокатор спрашивал хост о сроке */
     size_t bytes_since_poll;
+    size_t native_call_bytes; /* сумма кучи по вызовам функций на C после опроса */
     uint64_t rng;
 } RunState;
 
@@ -234,6 +228,29 @@ static int interrupt_handler(JSRuntime *rt, void *opaque)
         return 1;
     }
     return 0;
+}
+
+/*
+ * Опрашивать ли срок перед вызовом функции на C. Один вызов идёт без опроса
+ * не дольше, чем обходит всю кучу (docs/sandbox-spec.md), поэтому вызовы между
+ * опросами ограничены суммой кучи на их входе: при куче от NATIVE_CALL_BYTES
+ * хост спрашивают перед каждым, при маленькой — раз в несколько вызовов. Вопрос
+ * хосту стоит дороже, чем сама короткая функция.
+ *
+ * После отказа по памяти, обрыва или срока опрос обязателен: он прервёт скрипт,
+ * и ни один вызов, в том числе тула, больше не исполнится.
+ */
+#define NATIVE_CALL_BYTES (4u << 20)
+
+int sandbox_native_call_due(void)
+{
+    if (st.oom || st.aborted || st.timed_out)
+        return 1;
+    st.native_call_bytes += st.used;
+    if (st.native_call_bytes < NATIVE_CALL_BYTES)
+        return 0;
+    st.native_call_bytes = 0;
+    return 1;
 }
 
 /* xorshift64*: тот же генератор, что у QuickJS, но зерно задаёт хост. */
