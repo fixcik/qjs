@@ -975,9 +975,154 @@
      obj = JS_NewGlobalCConstructor(ctx, "RegExp", js_regexp_constructor, 2,
                                     ctx->class_proto[JS_CLASS_REGEXP]);
      ctx->regexp_ctor = js_dup(obj);
+--- a/libregexp-opcode.h
++++ b/libregexp-opcode.h
+@@ -54,5 +54,7 @@
+ DEF(check_advance, 1) /* pop one stack element and check that it is different from the character position */
+ DEF(prev, 1) /* go to the previous char */
+ DEF(simple_greedy_quant, 17)
++DEF(range_map, 3) /* range + карта начала Unicode, variable length */
++DEF(range32_map, 3) /* range32 + карта, variable length */
+ 
+ #endif /* DEF */
 --- a/libregexp.c
 +++ b/libregexp.c
-@@ -2048,6 +2048,8 @@
+@@ -313,6 +313,9 @@
+             val = get_u32(buf + pos + 1);
+             printf(" %d", val);
+             break;
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             {
+                 int n, i;
+@@ -324,6 +327,9 @@
+                 }
+             }
+             break;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             {
+                 int n, i;
+@@ -787,16 +793,38 @@
+     }
+     *pp = p;
+     return c;
++}
++
++/* Карта начала Unicode для больших классов (\p{L}, \s): латиница и кириллица
++ * проверяются одним битом, а не двоичным поиском по диапазонам. Карта лежит
++ * после диапазонов, чтобы те читались одинаково с ней и без неё. */
++#define RE_MAP_CHARS 0x500
++#define RE_MAP_BYTES (RE_MAP_CHARS / 8)
++#define RE_MAP_MIN_RANGES 8
++
++static void re_emit_range_map(REParseState *s, const CharRange *cr)
++{
++    uint8_t map[RE_MAP_BYTES] = { 0 };
++    uint32_t c;
++    int i;
++
++    for(i = 0; i < cr->len; i += 2) {
++        for(c = cr->points[i]; c < cr->points[i + 1] && c < RE_MAP_CHARS; c++)
++            map[c >> 3] |= 1 << (c & 7);
++    }
++    dbuf_put(&s->byte_code, map, sizeof(map));
+ }
+ 
+ static int re_emit_range(REParseState *s, const CharRange *cr)
+ {
+     int len, i;
+     uint32_t high;
++    bool has_map;
+ 
+     len = (unsigned)cr->len / 2;
+     if (len >= 65535)
+         return re_parse_error(s, "too many ranges");
++    has_map = len >= RE_MAP_MIN_RANGES;
+     if (len == 0) {
+         /* not sure it can really happen. Emit a match that is always
+            false */
+@@ -808,7 +836,7 @@
+         if (high <= 0xffff) {
+             /* can use 16 bit ranges with the conversion that 0xffff =
+                infinity */
+-            re_emit_op_u16(s, REOP_range, len);
++            re_emit_op_u16(s, has_map ? REOP_range_map : REOP_range, len);
+             for(i = 0; i < cr->len; i += 2) {
+                 dbuf_put_u16(&s->byte_code, cr->points[i]);
+                 high = cr->points[i + 1] - 1;
+@@ -817,12 +845,14 @@
+                 dbuf_put_u16(&s->byte_code, high);
+             }
+         } else {
+-            re_emit_op_u16(s, REOP_range32, len);
++            re_emit_op_u16(s, has_map ? REOP_range32_map : REOP_range32, len);
+             for(i = 0; i < cr->len; i += 2) {
+                 dbuf_put_u32(&s->byte_code, cr->points[i]);
+                 dbuf_put_u32(&s->byte_code, cr->points[i + 1] - 1);
+             }
+         }
++        if (has_map)
++            re_emit_range_map(s, cr);
+     }
+     return 0;
+ }
+@@ -964,10 +994,16 @@
+         opcode = bc_buf[pos];
+         len = reopcode_info[opcode].size;
+         switch(opcode) {
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             goto simple_char;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -1018,10 +1054,16 @@
+         opcode = bc_buf[pos];
+         len = reopcode_info[opcode].size;
+         switch(opcode) {
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             goto simple_char;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -1806,10 +1848,16 @@
+             assert(stack_size > 0);
+             stack_size--;
+             break;
++        case REOP_range_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 4;
+             break;
++        case REOP_range32_map:
++            len += RE_MAP_BYTES;
++            /* fallthrough */
+         case REOP_range32:
+             val = get_u16(bc_buf + pos + 1);
+             len += val * 8;
+@@ -2048,6 +2096,8 @@
      uint8_t *state_stack;
      size_t state_stack_size;
      size_t state_stack_len;
@@ -986,7 +1131,7 @@
  } REExecContext;
  
  static int push_state(REExecContext *s,
-@@ -2066,7 +2068,13 @@
+@@ -2066,7 +2116,13 @@
          new_size = s->state_stack_size * 3 / 2;
          if (new_size < 8)
              new_size = 8;
@@ -1001,7 +1146,7 @@
          if (!new_stack)
              return -1;
          s->state_stack_size = new_size;
-@@ -2096,6 +2104,85 @@
+@@ -2096,8 +2152,99 @@
              return LRE_RET_TIMEOUT;
      }
      return 0;
@@ -1019,13 +1164,17 @@
 +        return reopcode_info[*pc].size;
 +    case REOP_range:
 +        return 3 + 4 * get_u16(pc + 1);
++    case REOP_range_map:
++        return 3 + 4 * get_u16(pc + 1) + RE_MAP_BYTES;
 +    case REOP_range32:
 +        return 3 + 8 * get_u16(pc + 1);
++    case REOP_range32_map:
++        return 3 + 8 * get_u16(pc + 1) + RE_MAP_BYTES;
 +    default:
 +        return 0;
 +    }
-+}
-+
+ }
+ 
 +/* Подходит ли символ c инструкции pc из lre_char_op_size. То же сравнение, что
 + * в lre_exec_backtrack. */
 +static force_inline bool lre_char_matches(const REExecContext *s, const uint8_t *pc,
@@ -1048,6 +1197,10 @@
 +        return c == get_u16(pc + 1);
 +    case REOP_char32:
 +        return c == get_u32(pc + 1);
++    case REOP_range_map:
++        if (c < RE_MAP_CHARS)
++            return (pc[3 + 4 * get_u16(pc + 1) + (c >> 3)] >> (c & 7)) & 1;
++        /* fallthrough */
 +    case REOP_range:
 +        idx_max = get_u16(pc + 1) - 1;
 +        pc += 3;
@@ -1068,6 +1221,10 @@
 +                return true;
 +        }
 +        return false;
++    case REOP_range32_map:
++        if (c < RE_MAP_CHARS)
++            return (pc[3 + 8 * get_u16(pc + 1) + (c >> 3)] >> (c & 7)) & 1;
++        /* fallthrough */
 +    default: /* REOP_range32 */
 +        idx_max = get_u16(pc + 1) - 1;
 +        pc += 3;
@@ -1084,10 +1241,28 @@
 +        }
 +        return false;
 +    }
- }
- 
++}
++
  /* return 1 if match, 0 if not match or < 0 if error. */
-@@ -2496,7 +2583,23 @@
+ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+                                    StackInt *stack, int stack_len,
+@@ -2475,6 +2622,15 @@
+                 pc += 8 * n;
+             }
+             break;
++        case REOP_range_map:
++        case REOP_range32_map:
++            if (cptr >= cbuf_end)
++                goto no_match;
++            GET_CHAR(c, cptr, cbuf_end, cbuf_type);
++            if (!lre_char_matches(s, pc - 1, c))
++                goto no_match;
++            pc += lre_char_op_size(pc - 1) - 1;
++            break;
+         case REOP_prev:
+             /* go to the previous char */
+             if (cptr == s->cbuf)
+@@ -2496,7 +2652,23 @@
                  pc += (int)next_pos;
  
                  q = 0;
@@ -1112,15 +1287,18 @@
                      if (lre_poll_timeout(s))
                          return LRE_RET_TIMEOUT;
                      res = lre_exec_backtrack(s, capture, stack, stack_len,
-@@ -2529,13 +2632,156 @@
-         }
-     }
- }
+@@ -2526,16 +2698,161 @@
+             break;
+         default:
+             abort();
++        }
++    }
++}
 +
 +/* Пролог, который lre_compile ставит перед телом нелипкой регулярки:
 + * перебор позиций начала. */
 +#define RE_SCAN_PROLOGUE_LEN (5 + 1 + 5)
- 
++
 +/* С чего может начаться совпадение: набор инструкций, одна из которых первой
 + * прочтёт символ. Набор может быть шире настоящего, но не уже. */
 +#define RE_FIRST_OPS_MAX 8
@@ -1184,6 +1362,8 @@
 +        case REOP_dot:
 +        case REOP_range:
 +        case REOP_range32:
++        case REOP_range_map:
++        case REOP_range32_map:
 +            if (f->count == RE_FIRST_OPS_MAX)
 +                return false;
 +            f->ops[f->count++] = pc;
@@ -1236,7 +1416,7 @@
 +        if (!analyzed) {
 +            lre_analyze_first(s, pc, &first);
 +            analyzed = true;
-+        }
+         }
 +        if (first.anchored || cptr >= cbuf_end)
 +            return 0;
 +        GET_CHAR(c, cptr, cbuf_end, cbuf_type);
@@ -1257,9 +1437,9 @@
 +        }
 +        /* Неудачная попытка могла оставить свои группы. */
 +        memset(capture, 0, sizeof(capture[0]) * 2 * s->capture_count);
-+    }
-+}
-+
+     }
+ }
+ 
  /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
     starting position of the match and must be such as 0 <= cindex <=
     clen. */
@@ -1272,7 +1452,7 @@
  {
      REExecContext s_s, *s = &s_s;
      int re_flags, i, alloca_size, ret;
-@@ -2558,20 +2804,43 @@
+@@ -2558,20 +2875,43 @@
      s->state_size = sizeof(REExecState) +
          s->capture_count * sizeof(capture[0]) * 2 +
          s->stack_size_max * sizeof(stack_buf[0]);
@@ -1321,6 +1501,32 @@
  int lre_get_capture_count(const uint8_t *bc_buf)
  {
      return bc_buf[RE_HEADER_CAPTURE_COUNT];
+@@ -2630,19 +2970,25 @@
+             switch (*p) {
+             case REOP_save_reset: // has two 8 bit arguments
+                 break;
++            case REOP_range32_map:
+             case REOP_range32: // variable length
+                 nw = get_u16(&p[1]);  // number of pairs of uint32_t
+                 if (is_byte_swapped)
+                     n = bswap16(n);
+                 for (r = 3 + 8 * nw; n < r; n += 4)
+                     inplace_bswap32(&p[n]);
++                if (*p == REOP_range32_map)
++                    n += RE_MAP_BYTES;
+                 goto doswap16;
++            case REOP_range_map:
+             case REOP_range: // variable length
+                 nw = get_u16(&p[1]);  // number of pairs of uint16_t
+                 if (is_byte_swapped)
+                     n = bswap16(n);
+                 for (r = 3 + 4 * nw; n < r; n += 2)
+                     inplace_bswap16(&p[n]);
++                if (*p == REOP_range_map)
++                    n += RE_MAP_BYTES;
+                 goto doswap16;
+             default:
+             doswap16:
 --- a/libregexp.h
 +++ b/libregexp.h
 @@ -56,6 +56,10 @@
