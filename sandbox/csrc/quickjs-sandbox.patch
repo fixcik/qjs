@@ -50,10 +50,12 @@
      struct list_head link;
      struct list_head hash_link;
      JSValue key;
-@@ -1681,15 +1701,66 @@
+@@ -1679,7 +1699,50 @@
+ char *js_strdup(JSContext *ctx, const char *str)
+ {
      return js_strndup(ctx, str, strlen(str));
- }
- 
++}
++
 +#ifdef SANDBOX_SIZE_CHECKS
 +/* Размер массива из n элементов по elem байт. При переполнении size_t
 + * (в wasm32 он 32-битный) — SIZE_MAX: такой запрос аллокатор отвергает как
@@ -62,7 +64,7 @@
 +static inline size_t sandbox_array_bytes(uint64_t n, size_t elem)
 +{
 +    return n > SIZE_MAX / elem ? SIZE_MAX : (size_t)(n * elem);
-+}
+ }
 +#endif
 +
 +#ifdef SANDBOX_STRING_POLL
@@ -96,10 +98,10 @@
 +#define SANDBOX_CHARGE(ctx, work) 0
 +#define SANDBOX_DEBIT(ctx, work) do { } while (0)
 +#endif
-+
+ 
  static no_inline int js_realloc_array(JSContext *ctx, void **parray,
                                        int elem_size, int *psize, int req_size)
- {
+@@ -1687,9 +1750,17 @@
      int new_size;
      size_t slack;
      void *new_array;
@@ -412,7 +414,7 @@
  }
  
  JSValue JS_NewError(JSContext *ctx)
-@@ -7281,12 +7455,19 @@
+@@ -7281,6 +7455,12 @@
      ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
      if (rt->interrupt_handler) {
          if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
@@ -425,13 +427,14 @@
              JS_ThrowInterrupted(ctx);
              return -1;
          }
-     }
+@@ -7288,6 +7468,7 @@
      return 0;
  }
-+
  
++
  static inline __exception int js_poll_interrupts(JSContext *ctx)
  {
+     if (unlikely(--ctx->interrupt_counter <= 0)) {
 @@ -7361,6 +7542,7 @@
              }
              /* Note: for Proxy objects, proto is NULL */
@@ -805,16 +808,15 @@
                  /* remove leading zero limbs */
                  while (len > 1 && r->tab[len - 1] == 0)
                      len--;
-@@ -12318,7 +12636,13 @@
-             str = JS_ToCStringLen(ctx, &len, val);
+@@ -12319,6 +12637,12 @@
              JS_FreeValue(ctx, val);
              if (!str)
-+                return JS_EXCEPTION;
+                 return JS_EXCEPTION;
 +            /* Math.max, Float64Array.of и другие циклы по аргументам
 +             * разбирают строки без других опросов. */
 +            if (SANDBOX_CHARGE(ctx, len >> 3)) {
 +                JS_FreeCString(ctx, str);
-                 return JS_EXCEPTION;
++                return JS_EXCEPTION;
 +            }
              p = str;
              p += skip_spaces(p);
@@ -1450,10 +1452,11 @@
      dbuf_free(&bc_out);
      return -1;
  }
-@@ -33584,6 +34066,15 @@
+@@ -33583,6 +34065,15 @@
+     int stack_size, scope, idx;
      int function_size, byte_code_offset, cpool_offset;
      int closure_var_offset, vardefs_offset;
- 
++
 +#ifdef SANDBOX_SIZE_CHECKS
 +    /* Байткод разбора недописан после отказа выделения: resolve_variables
 +     * и resolve_labels читали бы обрезанные инструкции и метки -1. */
@@ -1462,10 +1465,9 @@
 +        goto fail;
 +    }
 +#endif
-+
+ 
      /* recompute scope linkage */
      for (scope = 0; scope < fd->scope_count; scope++) {
-         fd->scopes[scope].first = -1;
 @@ -33615,8 +34106,8 @@
         so it is necessary to create the closure variables before any
         other variable lookup is done. */
@@ -1720,12 +1722,10 @@
  }
  
  /* return 0 if before the first char */
-@@ -44223,7 +44783,18 @@
-             b[j++] = string_getc(p, &i);
-     *pbuf = b;
+@@ -44225,6 +44785,17 @@
      return j;
-+}
-+
+ }
+ 
 +#ifdef SANDBOX_STRING_POLL
 +/* unicode_normalize вернул -1: прерывание либо отказ выделения. */
 +static void sandbox_normalize_failed(JSContext *ctx)
@@ -1734,11 +1734,12 @@
 +        JS_ThrowInterrupted(ctx);
 +    else
 +        JS_ThrowOutOfMemory(ctx);
- }
++}
 +#endif
- 
++
  static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv)
+ {
 @@ -44255,7 +44826,11 @@
      // TODO(bnoordhuis) skip normalization when input is latin1
      an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
@@ -1834,7 +1835,18 @@
          c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
          if (c < 33) {
              if (c >= 9 && c <= 13) {
-@@ -48314,7 +48926,11 @@
+@@ -47678,6 +48290,10 @@
+         JS_ThrowStackOverflow(ctx);
+         return NULL;
+     }
++    /* Обработчик, который сам Proxy, удваивает работу на каждом уровне: 40
++     * уровней — 2^40 поисков ловушки целиком на C. */
++    if (SANDBOX_CHARGE(ctx, 1))
++        return NULL;
+ 
+     /* 's' should never be NULL */
+     if (s->is_revoked) {
+@@ -48314,7 +48930,11 @@
      if (js_get_length32(ctx, &len, prop_array))
          goto fail;
      if (len > 0) {
@@ -1846,7 +1858,7 @@
          if (!tab)
              goto fail;
      }
-@@ -48338,6 +48954,8 @@
+@@ -48338,6 +48958,8 @@
      /* check duplicate properties (XXX: inefficient, could store the
       * properties an a temporary object to use the hash) */
      for(i = 1; i < len; i++) {
@@ -1855,7 +1867,7 @@
          if (find_prop_key(tab, i, tab[i].atom) >= 0) {
              JS_ThrowTypeError(ctx, "proxy: duplicate property");
              goto fail;
-@@ -48368,6 +48986,8 @@
+@@ -48368,6 +48990,8 @@
          if (res) {  /* safety, property should be found */
              js_free_desc(ctx, &desc);
              if (!(desc.flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
@@ -1864,7 +1876,17 @@
                  idx = find_prop_key(tab, len, tab2[i].atom);
                  if (idx < 0) {
                      JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
-@@ -48890,6 +49510,7 @@
+@@ -48480,6 +49104,9 @@
+         JS_ThrowStackOverflow(ctx);
+         return -1;
+     }
++    /* Цепочку целей flat проходит заново для каждого элемента. */
++    if (SANDBOX_CHARGE(ctx, 1))
++        return -1;
+ 
+     if (s->is_revoked) {
+         JS_ThrowTypeErrorRevokedProxy(ctx);
+@@ -48890,6 +49517,7 @@
          h = JS_VALUE_GET_INT(key);
          break;
      case JS_TAG_STRING:
@@ -1872,7 +1894,7 @@
          h = hash_string(JS_VALUE_GET_STRING(key), 0);
          break;
      case JS_TAG_OBJECT:
-@@ -48904,6 +49525,7 @@
+@@ -48904,6 +49532,7 @@
          goto hash_float64;
      case JS_TAG_BIG_INT:
          r = JS_VALUE_GET_PTR(key);
@@ -1880,7 +1902,7 @@
          h = hash_string8((void *)r->tab, r->len * sizeof(*r->tab), 0);
          break;
      case JS_TAG_FLOAT64:
-@@ -48931,6 +49553,7 @@
+@@ -48931,6 +49560,7 @@
      uint32_t h;
      h = map_hash_key(ctx, key) & (s->hash_size - 1);
      list_for_each(el, &s->hash_table[h]) {
@@ -1888,7 +1910,7 @@
          mr = list_entry(el, JSMapRecord, hash_link);
          if (js_same_value_zero(ctx, mr->key, key))
              return mr;
-@@ -48960,7 +49583,11 @@
+@@ -48960,7 +49590,11 @@
      list_for_each(el, &s->records) {
          mr = list_entry(el, JSMapRecord, link);
          if (!mr->empty) {
@@ -1900,7 +1922,7 @@
              list_add_tail(&mr->hash_link, &new_hash_table[h]);
          }
      }
-@@ -48990,6 +49617,15 @@
+@@ -48990,6 +49624,15 @@
          return NULL; // pacify compiler
  }
  
@@ -1916,7 +1938,7 @@
  static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
                                     JSValueConst key)
  {
-@@ -49000,7 +49636,11 @@
+@@ -49000,7 +49643,11 @@
      if (!mr)
          return NULL;
      mr->ref_count = 1;
@@ -1928,7 +1950,7 @@
      mr->empty = false;
      if (s->is_weak) {
          JSWeakRefRecord *wr = js_malloc(ctx, sizeof(*wr));
-@@ -49010,12 +49650,20 @@
+@@ -49010,12 +49657,20 @@
          }
          wr->kind = JS_WEAK_REF_KIND_MAP;
          wr->u.map_record = mr;
@@ -1950,7 +1972,7 @@
      list_add_tail(&mr->hash_link, &s->hash_table[h]);
      list_add_tail(&mr->link, &s->records);
      s->record_count++;
-@@ -49031,6 +49679,11 @@
+@@ -49031,6 +49686,11 @@
         references to it */
  static void delete_map_weak_ref(JSRuntime *rt, JSMapRecord *mr)
  {
@@ -1962,7 +1984,7 @@
      JSWeakRefRecord **pwr, *wr;
  
      pwr = get_first_weak_ref(mr->key);
-@@ -49041,7 +49694,8 @@
+@@ -49041,7 +49701,8 @@
              break;
          pwr = &wr->next_weak_ref;
      }
@@ -1972,7 +1994,7 @@
      js_free_rt(rt, wr);
  }
  
-@@ -49477,6 +50131,12 @@
+@@ -49477,6 +50138,12 @@
      JSMapRecord *mr;
      struct list_head *el;
  
@@ -1985,7 +2007,7 @@
      it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
      if (!it) {
          *pdone = false;
-@@ -50060,6 +50720,10 @@
+@@ -50060,6 +50727,10 @@
      // can't clone this_val using js_map_constructor(),
      // test262 mandates we don't call the .add method
      list_for_each(el, &s->records) {
@@ -1996,7 +2018,7 @@
          mr = list_entry(el, JSMapRecord, link);
          if (mr->empty)
              continue;
-@@ -50143,6 +50807,10 @@
+@@ -50143,6 +50814,10 @@
          goto exception;
      t = JS_GetOpaque(newset, JS_CLASS_SET);
      list_for_each(el, &s->records) {
@@ -2007,7 +2029,7 @@
          mr = list_entry(el, JSMapRecord, link);
          if (mr->empty)
              continue;
-@@ -51794,6 +52462,11 @@
+@@ -51794,6 +52469,11 @@
  
      p = JS_VALUE_GET_STRING(str);
      for (k = 0; k < p->len;) {
@@ -2019,7 +2041,7 @@
          c = string_get(p, k);
          if (c == '%') {
              c = hex_decode(ctx, p, k);
-@@ -51905,6 +52578,11 @@
+@@ -51905,6 +52585,11 @@
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
      for (k = 0; k < p->len;) {
@@ -2031,7 +2053,7 @@
          c = string_get(p, k);
          k++;
          if (isURIUnescaped(c, isComponent)) {
-@@ -51969,6 +52647,11 @@
+@@ -51969,6 +52654,11 @@
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
      for (i = 0, len = p->len; i < len; i++) {
@@ -2043,7 +2065,7 @@
          c = string_get(p, i);
          if (isUnescaped(c)) {
              string_buffer_putc16(b, c);
-@@ -51995,6 +52678,11 @@
+@@ -51995,6 +52685,11 @@
      string_buffer_init(ctx, b, 0);
      p = JS_VALUE_GET_STRING(str);
      for (i = 0, len = p->len; i < len; i++) {
@@ -2055,7 +2077,7 @@
          c = string_get(p, i);
          if (c == '%') {
              if (i + 6 <= len
-@@ -53305,6 +53993,47 @@
+@@ -53305,6 +54000,47 @@
      return js_thisBigIntValue(ctx, this_val);
  }
  
@@ -2103,7 +2125,7 @@
  static JSValue js_bigint_asUintN(JSContext *ctx,
                                    JSValueConst this_val,
                                    int argc, JSValueConst *argv, int asIntN)
-@@ -53320,6 +54049,10 @@
+@@ -53320,6 +54056,10 @@
      if (bits == 0) {
          JS_FreeValue(ctx, a);
          res = __JS_NewShortBigInt(ctx, 0);
@@ -2114,7 +2136,7 @@
      } else if (JS_VALUE_GET_TAG(a) == JS_TAG_SHORT_BIG_INT) {
          /* fast case */
          if (bits >= JS_SHORT_BIG_INT_BITS) {
-@@ -54088,6 +54821,11 @@
+@@ -54088,6 +54828,11 @@
          return js_array_buffer_constructor2(ctx, JS_UNDEFINED, 0, pmax_len,
                                              JS_CLASS_ARRAY_BUFFER);
      }
@@ -2126,7 +2148,7 @@
      bs = abuf->data;
      old_len = abuf->byte_length;
      /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
-@@ -54103,6 +54841,21 @@
+@@ -54103,6 +54848,21 @@
      abuf->data = NULL;
      abuf->byte_length = 0;
      abuf->detached = true;
@@ -2148,7 +2170,7 @@
      return js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
                                          JS_CLASS_ARRAY_BUFFER,
                                          bs, abuf->free_func,
-@@ -55723,8 +56476,31 @@
+@@ -55723,7 +56483,30 @@
      JSValueConst cmp;
      JSValue (*getfun)(JSContext *ctx, const void *a);
      int elt_size;
@@ -2157,7 +2179,7 @@
 +    uint32_t sandbox_calls;
 +#endif
  };
- 
++
 +#ifdef SANDBOX_STRING_POLL
 +/* Сортировка без функции сравнения целиком на C и при 5·10^7 элементов
 + * идёт секунды. Сравнение опрашивает срок; после прерывания все элементы
@@ -2176,11 +2198,10 @@
 +    return psc->sandbox_cmp(a, b, opaque);
 +}
 +#endif
-+
+ 
  static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
      struct TA_sort_context *psc = opaque;
-     JSContext *ctx = psc->ctx;
-@@ -55857,7 +56633,11 @@
+@@ -55857,7 +56640,11 @@
              size_t i, j;
  
              /* XXX: a stable sort would use less memory */
@@ -2192,7 +2213,7 @@
              if (!array_idx)
                  return JS_EXCEPTION;
              for(i = 0; i < len; i++)
-@@ -55912,6 +56692,11 @@
+@@ -55912,6 +56699,11 @@
          done:
              js_free(ctx, array_idx);
          } else {
@@ -2204,7 +2225,7 @@
              rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
              if (tsc.exception)
                  return JS_EXCEPTION;
-@@ -57350,7 +58135,7 @@
+@@ -57350,7 +58142,7 @@
              break;
          pwr = &wr->next_weak_ref;
      }
@@ -2213,7 +2234,7 @@
      js_free_rt(rt, wrd);
      js_free_rt(rt, wr);
  }
-@@ -57433,7 +58218,7 @@
+@@ -57433,7 +58225,7 @@
              break;
          pwr = &wr->next_weak_ref;
      }
@@ -2222,7 +2243,7 @@
      js_free_rt(rt, wr);
  }
  
-@@ -57623,7 +58408,11 @@
+@@ -57623,7 +58415,11 @@
          switch(wr->kind) {
          case JS_WEAK_REF_KIND_MAP:
              mr = wr->u.map_record;
@@ -2234,7 +2255,7 @@
              assert(s->is_weak);
              assert(!mr->empty); /* no iterator on WeakMap/WeakSet */
              list_del(&mr->hash_link);
-@@ -57710,6 +58499,11 @@
+@@ -57710,6 +58506,11 @@
      JSWeakRefRecord **pwr = get_first_weak_ref(target);
      /* Add the weak reference */
      wr->next_weak_ref = *pwr;

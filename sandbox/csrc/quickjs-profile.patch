@@ -105,7 +105,7 @@
      rt->current_stack_frame = sf->prev_frame;
      return ret_val;
  }
-@@ -58957,3 +58975,5 @@
+@@ -58964,3 +58982,5 @@
  #undef malloc
  #undef free
  #undef realloc
